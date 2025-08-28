@@ -1,0 +1,746 @@
+use log::{error, info, warn};
+use regex::Regex;
+use rustls::{Certificate, PrivateKey, ServerConfig};
+use rustls_pemfile::{certs, pkcs8_private_keys};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
+
+// TLS Fingerprint structure
+#[derive(Debug, Clone)]
+pub struct TlsFingerprint {
+    pub cipher_suite: String,
+    pub protocol_version: String,
+    pub extensions: Vec<String>,
+    pub curve_groups: Vec<String>,
+    pub signature_algorithms: Vec<String>,
+}
+
+// Request structure
+#[derive(Debug, Clone)]
+pub struct GatewayRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub client_addr: SocketAddr,
+    pub tls_fingerprint: Option<TlsFingerprint>,
+}
+
+// Response structure
+#[derive(Debug, Clone)]
+pub struct GatewayResponse {
+    pub status_code: u16,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+// Service configuration
+#[derive(Debug, Clone)]
+pub struct ServiceConfig {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub routes: Vec<RouteConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteConfig {
+    pub pattern: String,
+    pub method: String,
+}
+
+#[derive(Debug, Clone)]
+struct RateLimitInfo {
+    requests: Vec<std::time::Instant>,
+    ban_expires_at: Option<std::time::Instant>,
+}
+
+impl RateLimitInfo {
+    fn new() -> Self {
+        Self {
+            requests: Vec::new(),
+            ban_expires_at: None,
+        }
+    }
+}
+
+// Main Gateway struct
+#[derive(Clone)]
+pub struct ApiGateway {
+    services: Arc<Vec<ServiceConfig>>,
+    rate_limits: Arc<tokio::sync::Mutex<HashMap<String, RateLimitInfo>>>,
+    max_requests_per_minute: usize,
+}
+
+impl ApiGateway {
+    pub fn new() -> Self {
+        Self {
+            services: Arc::new(vec![
+                ServiceConfig {
+                    name: "auth-service".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: 8081,
+                    routes: vec![
+                        RouteConfig {
+                            pattern: "/auth/login".to_string(),
+                            method: "POST".to_string(),
+                        },
+                        RouteConfig {
+                            pattern: "/auth/validate".to_string(),
+                            method: "GET".to_string(),
+                        },
+                    ],
+                },
+                ServiceConfig {
+                    name: "user-service".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: 8082,
+                    routes: vec![
+                        RouteConfig {
+                            pattern: "/users".to_string(),
+                            method: "GET".to_string(),
+                        },
+                        RouteConfig {
+                            pattern: "/users/:id".to_string(),
+                            method: "GET".to_string(),
+                        },
+                        RouteConfig {
+                            pattern: "/users".to_string(),
+                            method: "POST".to_string(),
+                        },
+                    ],
+                },
+                ServiceConfig {
+                    name: "crypto-service".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: 8883,
+                    routes: vec![RouteConfig {
+                        pattern: "/wallet-tracker/wallet/list-chain".to_string(),
+                        method: "GET".to_string(),
+                    }],
+                },
+            ]),
+            rate_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            max_requests_per_minute: 60,
+        }
+    }
+
+    // Extract TLS fingerprint from connection
+    fn extract_tls_fingerprint(&self, stream: &TlsStream<TcpStream>) -> TlsFingerprint {
+        let connection_info = stream.get_ref().1;
+
+        let cipher_suite = connection_info
+            .negotiated_cipher_suite()
+            .map(|cs| format!("{:?}", cs.suite()))
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        let protocol_version = connection_info
+            .protocol_version()
+            .map(|pv| format!("{:?}", pv))
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        TlsFingerprint {
+            cipher_suite,
+            protocol_version,
+            extensions: vec![], // Would need deeper TLS inspection
+            curve_groups: vec![],
+            signature_algorithms: vec![],
+        }
+    }
+
+    // Parse HTTP request
+    async fn parse_request(
+        &self,
+        stream: &mut TlsStream<TcpStream>,
+    ) -> Result<GatewayRequest, Box<dyn std::error::Error + Send + Sync>> {
+        let mut buffer = vec![0; 8192];
+        let bytes_read = stream.read(&mut buffer).await?;
+        buffer.truncate(bytes_read);
+
+        let request_str = String::from_utf8_lossy(&buffer);
+        let lines: Vec<&str> = request_str.lines().collect();
+
+        if lines.is_empty() {
+            return Err("Empty request".into());
+        }
+
+        // Parse request line
+        let first_line_parts: Vec<&str> = lines[0].split_whitespace().collect();
+        if first_line_parts.len() < 3 {
+            return Err("Invalid request line".into());
+        }
+
+        let method = first_line_parts[0].to_string();
+        let path = first_line_parts[1].to_string();
+
+        // Parse headers
+        let mut headers = HashMap::new();
+        let mut body_start = 0;
+
+        for (i, line) in lines.iter().enumerate().skip(1) {
+            if line.is_empty() {
+                body_start = i + 1;
+                break;
+            }
+            if let Some(colon_pos) = line.find(':') {
+                let key = line[..colon_pos].trim().to_lowercase();
+                let value = line[colon_pos + 1..].trim().to_string();
+                headers.insert(key, value);
+            }
+        }
+
+        // Parse body
+        let body = if body_start < lines.len() {
+            lines[body_start..].join("\n").into_bytes()
+        } else {
+            Vec::new()
+        };
+
+        let client_addr = stream.get_ref().0.peer_addr()?;
+        let tls_fingerprint = Some(self.extract_tls_fingerprint(stream));
+
+        Ok(GatewayRequest {
+            method,
+            path,
+            headers,
+            body,
+            client_addr,
+            tls_fingerprint,
+        })
+    }
+
+    // Filter request - custom validation logic
+    pub async fn filter_request(&self, request: &mut GatewayRequest) -> Result<bool, String> {
+        let client_ip = request.client_addr.ip().to_string();
+
+        // Rate limiting
+        {
+            let mut rate_limits = self.rate_limits.lock().await;
+            let rate_info = rate_limits
+                .entry(client_ip.clone())
+                .or_insert_with(RateLimitInfo::new);
+
+            let now = std::time::Instant::now();
+
+            // Jika masih dibanned
+            if let Some(ban_expires_at) = rate_info.ban_expires_at {
+                if now < ban_expires_at {
+                    let remaining = ban_expires_at.duration_since(now).as_secs();
+                    info!("IP {} is still banned for {} seconds", client_ip, remaining);
+                    return Err(format!(
+                        "IP {} is banned ({}s remaining)",
+                        client_ip, remaining
+                    ));
+                } else {
+                    // Reset ban kalau sudah lewat
+                    rate_info.ban_expires_at = None;
+                    rate_info.requests.clear();
+                }
+            }
+
+            // Bersihkan request lebih tua dari 5 detik
+            let cutoff = now - std::time::Duration::from_secs(5);
+            rate_info.requests.retain(|&time| time > cutoff);
+
+            // Masukkan request baru
+            rate_info.requests.push(now);
+
+            // Kalau lebih dari 10 request dalam 5 detik
+            if rate_info.requests.len() > 10 {
+                let ban_duration = std::time::Duration::from_secs(60);
+
+                // Jika sudah ada ban, tambahkan waktunya
+                if let Some(ban_expires_at) = rate_info.ban_expires_at {
+                    rate_info.ban_expires_at = Some(ban_expires_at + ban_duration);
+                } else {
+                    rate_info.ban_expires_at = Some(now + ban_duration);
+                }
+
+                let until = rate_info
+                    .ban_expires_at
+                    .unwrap()
+                    .duration_since(now)
+                    .as_secs();
+                info!("IP {} banned for {} more seconds", client_ip, until);
+                return Err(format!("Rate limit exceeded. Banned {}s", until));
+            }
+        }
+
+        // Authentication check for protected routes
+        if request.path.starts_with("/users") && request.method != "GET" {
+            if !request.headers.contains_key("authorization") {
+                return Err("Missing authorization header".to_string());
+            }
+        }
+
+        // TLS Fingerprint validation (example)
+        if let Some(ref fingerprint) = request.tls_fingerprint {
+            info!(
+                "TLS Fingerprint - Cipher: {}, Version: {}",
+                fingerprint.cipher_suite, fingerprint.protocol_version
+            );
+
+            // You can add custom logic here to block/allow based on TLS fingerprint
+            if fingerprint.cipher_suite.contains("WEAK") {
+                return Err("Weak cipher suite not allowed".to_string());
+            }
+        }
+
+        // Log request details
+        info!(
+            "Request from {}: {} {}",
+            client_ip, request.method, request.path
+        );
+
+        Ok(true) // Allow request to continue
+    }
+
+    // Route matching
+    fn match_route(&self, path: &str, method: &str) -> Option<&ServiceConfig> {
+        for service in &*self.services {
+            for route in &service.routes {
+                if self.is_route_match(&route.pattern, path) && route.method == method {
+                    return Some(service);
+                }
+            }
+        }
+        None
+    }
+
+    // Simple route matching (supports :param patterns)
+    fn is_route_match(&self, pattern: &str, path: &str) -> bool {
+        if pattern == path {
+            return true;
+        }
+
+        let pattern_parts: Vec<&str> = pattern.split('/').collect();
+        let path_parts: Vec<&str> = path.split('/').collect();
+
+        if pattern_parts.len() != path_parts.len() {
+            return false;
+        }
+
+        for (pattern_part, path_part) in pattern_parts.iter().zip(path_parts.iter()) {
+            if !pattern_part.starts_with(':') && pattern_part != path_part {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    // Upstream peer selection - custom logic for service routing
+    pub async fn upstream_peer(&self, request: &GatewayRequest) -> Result<(String, u16), String> {
+        // Custom routing logic based on path and other criteria
+        match request.path.as_str() {
+            "/health" => {
+                // Health check - return gateway status
+                return Err("HEALTH_CHECK".to_string()); // Special case
+            }
+            path if path.starts_with("/api/v1") => {
+                // Remove API version prefix and route normally
+                let clean_path = path.strip_prefix("/api/v1").unwrap_or(path);
+                if let Some(service) = self.match_route(clean_path, &request.method) {
+                    return Ok((service.host.clone(), service.port));
+                }
+            }
+            path => {
+                if let Some(service) = self.match_route(path, &request.method) {
+                    return Ok((service.host.clone(), service.port));
+                }
+            }
+        }
+
+        Err("No matching service found".to_string())
+    }
+
+    // Forward request to upstream service
+    async fn forward_to_upstream(
+        &self,
+        request: &GatewayRequest,
+        host: &str,
+        port: u16,
+    ) -> Result<GatewayResponse, Box<dyn std::error::Error + Send + Sync>> {
+        let addr = format!("{}:{}", host, port);
+        let mut stream = TcpStream::connect(&addr).await?;
+
+        // Build HTTP request
+        let mut http_request = format!("{} {} HTTP/1.1\r\n", request.method, request.path);
+        http_request.push_str(&format!("Host: {}\r\n", addr));
+
+        for (key, value) in &request.headers {
+            if key != "host" {
+                // Don't duplicate host header
+                http_request.push_str(&format!("{}: {}\r\n", key, value));
+            }
+        }
+
+        http_request.push_str("\r\n");
+
+        // Send request
+        stream.write_all(http_request.as_bytes()).await?;
+        if !request.body.is_empty() {
+            stream.write_all(&request.body).await?;
+        }
+
+        // Read response
+        let mut buffer = vec![0; 8192];
+        let bytes_read = stream.read(&mut buffer).await?;
+        buffer.truncate(bytes_read);
+
+        let response_str = String::from_utf8_lossy(&buffer);
+        let lines: Vec<&str> = response_str.lines().collect();
+
+        if lines.is_empty() {
+            return Err("Empty response from upstream".into());
+        }
+
+        // Parse status line
+        let status_line_parts: Vec<&str> = lines[0].split_whitespace().collect();
+        let status_code = status_line_parts
+            .get(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500);
+
+        // Parse response headers
+        let mut headers = HashMap::new();
+        let mut body_start = 0;
+
+        for (i, line) in lines.iter().enumerate().skip(1) {
+            if line.is_empty() {
+                body_start = i + 1;
+                break;
+            }
+            if let Some(colon_pos) = line.find(':') {
+                let key = line[..colon_pos].trim().to_lowercase();
+                let value = line[colon_pos + 1..].trim().to_string();
+                headers.insert(key, value);
+            }
+        }
+
+        // Parse response body
+        let body = if body_start < lines.len() {
+            lines[body_start..].join("\n").into_bytes()
+        } else {
+            Vec::new()
+        };
+
+        Ok(GatewayResponse {
+            status_code,
+            headers,
+            body,
+        })
+    }
+
+    // Response filter - modify response before sending to client
+    pub async fn filter_response(
+        &self,
+        request: &GatewayRequest,
+        response: &mut GatewayResponse,
+    ) -> Result<(), String> {
+        // Add CORS headers
+        response
+            .headers
+            .insert("access-control-allow-origin".to_string(), "*".to_string());
+        response.headers.insert(
+            "access-control-allow-methods".to_string(),
+            "GET, POST, PUT, DELETE, OPTIONS".to_string(),
+        );
+        response
+            .headers
+            .insert("access-control-allow-headers".to_string(), "*".to_string());
+
+        // Add security headers
+        response
+            .headers
+            .insert("x-content-type-options".to_string(), "nosniff".to_string());
+        response
+            .headers
+            .insert("x-frame-options".to_string(), "DENY".to_string());
+        response
+            .headers
+            .insert("x-xss-protection".to_string(), "1; mode=block".to_string());
+
+        // Add custom gateway header
+        response
+            .headers
+            .insert("x-gateway".to_string(), "RustApiGateway/1.0".to_string());
+
+        // Remove sensitive headers from upstream
+        response.headers.remove("server");
+        response.headers.remove("x-powered-by");
+
+        // Log response
+        info!(
+            "Response to {}: {} - Status: {}",
+            request.client_addr.ip(),
+            request.path,
+            response.status_code
+        );
+
+        // Modify response based on content type or other criteria
+        if let Some(content_type) = response.headers.get("content-type") {
+            if content_type.contains("application/json") {
+                // Could modify JSON responses here if needed
+                // For example, add metadata or filter sensitive data
+            }
+        }
+
+        Ok(())
+    }
+
+    // Send response to client
+    async fn send_response(
+        &self,
+        stream: &mut TlsStream<TcpStream>,
+        response: &GatewayResponse,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut http_response = format!("HTTP/1.1 {} OK\r\n", response.status_code);
+
+        for (key, value) in &response.headers {
+            http_response.push_str(&format!("{}: {}\r\n", key, value));
+        }
+
+        http_response.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+        http_response.push_str("\r\n");
+
+        stream.write_all(http_response.as_bytes()).await?;
+        stream.write_all(&response.body).await?;
+
+        Ok(())
+    }
+
+    // Send error response
+    async fn send_error(
+        &self,
+        stream: &mut TlsStream<TcpStream>,
+        status_code: u16,
+        message: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let error_body = format!(r#"{{"error": "{}", "status": {}}}"#, message, status_code);
+        let mut response = GatewayResponse {
+            status_code,
+            headers: HashMap::new(),
+            body: error_body.into_bytes(),
+        };
+
+        response
+            .headers
+            .insert("content-type".to_string(), "application/json".to_string());
+        self.send_response(stream, &response).await
+    }
+
+    // Handle client connection
+    async fn handle_connection(&self, mut stream: TlsStream<TcpStream>) {
+        let result = async {
+            // Parse request
+            let mut request = self.parse_request(&mut stream).await?;
+
+            // Filter request
+            if let Err(error_msg) = self.filter_request(&mut request).await {
+                self.send_error(&mut stream, 429, &error_msg).await?;
+                return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+            }
+
+            // Handle special cases
+            if request.path == "/health" {
+                let health_response = GatewayResponse {
+                    status_code: 200,
+                    headers: {
+                        let mut headers = HashMap::new();
+                        headers.insert("content-type".to_string(), "application/json".to_string());
+                        headers
+                    },
+                    body: r#"{"status": "healthy", "gateway": "RustApiGateway"}"#.into(),
+                };
+                self.send_response(&mut stream, &health_response).await?;
+                return Ok(());
+            } else if request.path == "/hello" {
+                let health_response = GatewayResponse {
+                    status_code: 200,
+                    headers: {
+                        let mut headers = HashMap::new();
+                        headers.insert("content-type".to_string(), "application/json".to_string());
+                        headers
+                    },
+                    body: r#"{"message": "hello world", "solarSystem": "proximaCentauri"}"#.into(),
+                };
+                self.send_response(&mut stream, &health_response).await?;
+                return Ok(());
+            }
+
+            // Get upstream peer
+            let (host, port) = match self.upstream_peer(&request).await {
+                Ok((host, port)) => (host, port),
+                Err(error_msg) => {
+                    self.send_error(&mut stream, 404, &error_msg).await?;
+                    return Ok(());
+                }
+            };
+
+            // Forward to upstream
+            let mut response = match self.forward_to_upstream(&request, &host, port).await {
+                Ok(response) => response,
+                Err(_) => {
+                    self.send_error(&mut stream, 502, "Upstream service unavailable")
+                        .await?;
+                    return Ok(());
+                }
+            };
+
+            // Filter response
+            if let Err(error_msg) = self.filter_response(&request, &mut response).await {
+                self.send_error(&mut stream, 500, &error_msg).await?;
+                return Ok(());
+            }
+
+            // Send response to client
+            self.send_response(&mut stream, &response).await?;
+
+            // Logging
+            self.log_transaction(&request, &response).await;
+
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = result {
+            error!("Error handling connection: {}", e);
+        }
+    }
+
+    // Logging method
+    pub async fn log_transaction(&self, request: &GatewayRequest, response: &GatewayResponse) {
+        info!(
+            "Transaction - {} {} from {} -> Status: {} | TLS: {:?}",
+            request.method,
+            request.path,
+            request.client_addr.ip(),
+            response.status_code,
+            request.tls_fingerprint.as_ref().map(|fp| &fp.cipher_suite)
+        );
+    }
+
+    // Load TLS configuration
+    fn load_tls_config() -> Result<ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+        // In a real implementation, you'd load actual certificate files
+        // For this example, we'll create a self-signed certificate
+
+        let cert_file = "server.crt";
+        let key_file = "server.key";
+
+        // Read certificate
+        let cert_file = File::open(cert_file)?;
+        let mut cert_reader = BufReader::new(cert_file);
+        let cert_chain = certs(&mut cert_reader)?
+            .into_iter()
+            .map(Certificate)
+            .collect();
+
+        // Read private key
+        let key_file = File::open(key_file)?;
+        let mut key_reader = BufReader::new(key_file);
+        let mut keys = pkcs8_private_keys(&mut key_reader)?;
+
+        let key = match keys.len() {
+            0 => return Err("No private key found".into()),
+            1 => PrivateKey(keys.remove(0)),
+            _ => return Err("Multiple private keys found".into()),
+        };
+
+        let config = ServerConfig::builder()
+            .with_safe_defaults()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key)
+            .map_err(|e| format!("TLS config error: {}", e))?;
+
+        Ok(config)
+    }
+
+    // Start the gateway server
+    pub async fn start(self, port: u16) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Setup TLS
+        let tls_config = Self::load_tls_config()?;
+        let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
+
+        // Start HTTP server (port 80)
+        let http_listener = TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
+        info!("API Gateway HTTP server listening on port {}", port);
+
+        // Start HTTPS server (port 443)
+        let https_listener = TcpListener::bind(format!("0.0.0.0:{}", port + 363)).await?;
+        info!("API Gateway HTTPS server listening on port {}", port + 363);
+
+        // Handle HTTPS connections
+        let gateway_clone = Arc::new(self);
+        let tls_acceptor_clone = tls_acceptor.clone();
+
+        tokio::spawn(async move {
+            loop {
+                match https_listener.accept().await {
+                    Ok((stream, addr)) => {
+                        info!("New HTTPS connection from: {}", addr);
+                        let tls_acceptor = tls_acceptor_clone.clone();
+                        let gateway = gateway_clone.clone();
+
+                        tokio::spawn(async move {
+                            match tls_acceptor.accept(stream).await {
+                                Ok(tls_stream) => {
+                                    gateway.handle_connection(tls_stream).await;
+                                }
+                                Err(e) => {
+                                    error!("TLS handshake failed: {}", e);
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        error!("Failed to accept HTTPS connection: {}", e);
+                    }
+                }
+            }
+        });
+
+        // Handle HTTP connections (main loop)
+        loop {
+            match http_listener.accept().await {
+                Ok((mut stream, addr)) => {
+                    // Tambahkan `mut` pada stream
+                    info!("New HTTP connection from: {}, redirecting to HTTPS", addr);
+                    // Jalankan di thread terpisah agar tidak memblokir loop utama
+                    tokio::spawn(async move {
+                        let response = b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://localhost:8443/\r\n\r\n";
+                        if let Err(e) = stream.write_all(response).await {
+                            error!("Failed to send redirect response: {}", e);
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!("Failed to accept HTTP connection: {}", e);
+                }
+            }
+        }
+    }
+}
+
+// Main function
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Hapus Send + Sync
+    env_logger::init();
+
+    let gateway = ApiGateway::new();
+
+    info!("Starting Rust API Gateway...");
+    gateway.start(8080).await;
+
+    Ok(())
+}
