@@ -60,6 +60,8 @@ pub struct RouteConfig {
 struct RateLimitInfo {
     requests: Vec<std::time::Instant>,
     ban_expires_at: Option<std::time::Instant>,
+    ban_level: u32,              // Level ban untuk progressive punishment
+    abuse_count_during_ban: u32, // Counter abuse selama ban
 }
 
 impl RateLimitInfo {
@@ -67,6 +69,20 @@ impl RateLimitInfo {
         Self {
             requests: Vec::new(),
             ban_expires_at: None,
+            ban_level: 0,
+            abuse_count_during_ban: 0,
+        }
+    }
+
+    // Hitung durasi ban berdasarkan level
+    fn calculate_ban_duration(&self) -> std::time::Duration {
+        match self.ban_level {
+            0 => std::time::Duration::from_secs(60),   // 1 menit
+            1 => std::time::Duration::from_secs(300),  // 5 menit
+            2 => std::time::Duration::from_secs(900),  // 15 menit
+            3 => std::time::Duration::from_secs(1800), // 30 menit
+            4 => std::time::Duration::from_secs(3600), // 1 jam
+            _ => std::time::Duration::from_secs(7200), // 2 jam (maksimum)
         }
     }
 }
@@ -216,11 +232,11 @@ impl ApiGateway {
         })
     }
 
-    // Filter request - custom validation logic
+    // Enhanced filter request with progressive ban system
     pub async fn filter_request(&self, request: &mut GatewayRequest) -> Result<bool, String> {
         let client_ip = request.client_addr.ip().to_string();
 
-        // Rate limiting
+        // Rate limiting dengan progressive ban
         {
             let mut rate_limits = self.rate_limits.lock().await;
             let rate_info = rate_limits
@@ -229,19 +245,48 @@ impl ApiGateway {
 
             let now = std::time::Instant::now();
 
-            // Jika masih dibanned
+            // Cek apakah masih dalam periode ban
             if let Some(ban_expires_at) = rate_info.ban_expires_at {
                 if now < ban_expires_at {
+                    // Masih dibanned - hitung abuse selama ban
+                    rate_info.abuse_count_during_ban += 1;
+
                     let remaining = ban_expires_at.duration_since(now).as_secs();
-                    info!("IP {} is still banned for {} seconds", client_ip, remaining);
+
+                    // Jika abuse count mencapai threshold (misalnya setiap 50 request)
+                    // maka perpanjang ban dengan level yang lebih tinggi
+                    if rate_info.abuse_count_during_ban % 50 == 0 {
+                        rate_info.ban_level = std::cmp::min(rate_info.ban_level + 1, 5);
+                        let additional_ban_duration = rate_info.calculate_ban_duration();
+                        rate_info.ban_expires_at = Some(now + additional_ban_duration);
+
+                        let new_remaining = additional_ban_duration.as_secs();
+                        warn!(
+                            "IP {} escalated to ban level {} for continued abuse ({} requests during ban). New ban duration: {}s",
+                            client_ip, rate_info.ban_level, rate_info.abuse_count_during_ban, new_remaining
+                        );
+
+                        return Err(format!(
+                            "IP {} ban escalated to level {} ({}s). Stop abusing the system!",
+                            client_ip, rate_info.ban_level, new_remaining
+                        ));
+                    }
+
+                    info!(
+                        "IP {} is still banned for {}s (abuse count during ban: {})",
+                        client_ip, remaining, rate_info.abuse_count_during_ban
+                    );
                     return Err(format!(
-                        "IP {} is banned ({}s remaining)",
-                        client_ip, remaining
+                        "IP {} is banned ({}s remaining, {} abuses during ban)",
+                        client_ip, remaining, rate_info.abuse_count_during_ban
                     ));
                 } else {
-                    // Reset ban kalau sudah lewat
+                    // Ban sudah berakhir - reset statistik
+                    info!("IP {} ban expired, resetting stats", client_ip);
                     rate_info.ban_expires_at = None;
                     rate_info.requests.clear();
+                    rate_info.abuse_count_during_ban = 0;
+                    // Ban level tidak di-reset agar ada efek jera
                 }
             }
 
@@ -249,27 +294,26 @@ impl ApiGateway {
             let cutoff = now - std::time::Duration::from_secs(5);
             rate_info.requests.retain(|&time| time > cutoff);
 
-            // Masukkan request baru
+            // Tambahkan request baru
             rate_info.requests.push(now);
 
-            // Kalau lebih dari 10 request dalam 5 detik
+            // Cek rate limit - kalau lebih dari 10 request dalam 5 detik
             if rate_info.requests.len() > 10 {
-                let ban_duration = std::time::Duration::from_secs(60);
+                // Tentukan durasi ban berdasarkan level saat ini
+                let ban_duration = rate_info.calculate_ban_duration();
+                rate_info.ban_expires_at = Some(now + ban_duration);
+                rate_info.abuse_count_during_ban = 0; // Reset abuse counter untuk ban baru
 
-                // Jika sudah ada ban, tambahkan waktunya
-                if let Some(ban_expires_at) = rate_info.ban_expires_at {
-                    rate_info.ban_expires_at = Some(ban_expires_at + ban_duration);
-                } else {
-                    rate_info.ban_expires_at = Some(now + ban_duration);
-                }
+                warn!(
+                    "IP {} banned at level {} for {}s due to rate limit violation ({} requests in 5s)",
+                    client_ip, rate_info.ban_level, ban_duration.as_secs(), rate_info.requests.len()
+                );
 
-                let until = rate_info
-                    .ban_expires_at
-                    .unwrap()
-                    .duration_since(now)
-                    .as_secs();
-                info!("IP {} banned for {} more seconds", client_ip, until);
-                return Err(format!("Rate limit exceeded. Banned {}s", until));
+                return Err(format!(
+                    "Rate limit exceeded! Banned for {}s (level {})",
+                    ban_duration.as_secs(),
+                    rate_info.ban_level
+                ));
             }
         }
 
@@ -731,15 +775,13 @@ impl ApiGateway {
 }
 
 // Main function
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Hapus Send + Sync
     env_logger::init();
 
     let gateway = ApiGateway::new();
 
-    info!("Starting Rust API Gateway...");
+    info!("Starting Rust API Gateway with Progressive Ban System...");
     gateway.start(8080).await;
 
     Ok(())
