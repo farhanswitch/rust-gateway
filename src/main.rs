@@ -1,8 +1,8 @@
 use log::{error, info, warn};
-use regex::Regex;
+// use regex::Regex;
 use rustls::{Certificate, PrivateKey, ServerConfig};
 use rustls_pemfile::{certs, pkcs8_private_keys};
-use serde_json::Value;
+// use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -11,6 +11,45 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
+
+async fn extract_path(mut stream: &mut tokio::net::TcpStream) -> String {
+    let mut buffer = [0; 1024];
+
+    // Async read
+    let n = stream.read(&mut buffer).await.unwrap();
+
+    // Convert ke String hanya bagian yang terbaca
+    let request = String::from_utf8_lossy(&buffer[..n]);
+
+    // Ambil baris pertama (request line)
+    if let Some(first_line) = request.lines().next() {
+        // Format: GET /path?query HTTP/1.1
+        let parts: Vec<&str> = first_line.split_whitespace().collect();
+        if parts.len() >= 2 {
+            let path = parts[1];
+            return path.to_string();
+        }
+    }
+    "".to_string()
+}
+impl TlsFingerprint {
+    pub fn to_ja3_string(&self) -> String {
+        format!(
+            "{},{},{},{},{}",
+            self.protocol_version,
+            self.cipher_suite,
+            self.extensions.join("-"),
+            self.curve_groups.join("-"),
+            self.signature_algorithms.join("-"),
+        )
+    }
+
+    pub fn to_ja3_hash(&self) -> String {
+        let ja3_str = self.to_ja3_string();
+        let digest = md5::compute(ja3_str.as_bytes());
+        format!("{:x}", digest)
+    }
+}
 
 // TLS Fingerprint structure
 #[derive(Debug, Clone)]
@@ -234,8 +273,32 @@ impl ApiGateway {
 
     // Enhanced filter request with progressive ban system
     pub async fn filter_request(&self, request: &mut GatewayRequest) -> Result<bool, String> {
-        let client_ip = request.client_addr.ip().to_string();
+        let mut client_ip = request.client_addr.ip().to_string();
+        let mut ja3_str: String = request.client_addr.ip().to_string();
+        let mut ja3_hash: String = "".to_string();
 
+        let mut request_user_agent = "UA";
+        if let Some(ua) = request.headers.get("user-agent") {
+            request_user_agent = &ua;
+        };
+        // TLS Fingerprint validation (example)
+        if let Some(ref fingerprint) = request.tls_fingerprint {
+            ja3_str = fingerprint.to_ja3_string();
+            ja3_hash = fingerprint.to_ja3_hash();
+
+            info!(
+                "TLS Fingerprint (JA3) - String: {}, Hash: {}, String Identifier: {}",
+                ja3_str,
+                ja3_hash,
+                request.client_addr.ip().to_string() + request_user_agent + &ja3_hash
+            );
+            client_ip =
+                request.client_addr.ip().to_string() + "-" + request_user_agent + "-" + &ja3_hash;
+            // You can add custom logic here to block/allow based on TLS fingerprint
+            if fingerprint.cipher_suite.contains("WEAK") {
+                return Err("Weak cipher suite not allowed".to_string());
+            }
+        }
         // Rate limiting dengan progressive ban
         {
             let mut rate_limits = self.rate_limits.lock().await;
@@ -324,19 +387,6 @@ impl ApiGateway {
             }
         }
 
-        // TLS Fingerprint validation (example)
-        if let Some(ref fingerprint) = request.tls_fingerprint {
-            info!(
-                "TLS Fingerprint - Cipher: {}, Version: {}",
-                fingerprint.cipher_suite, fingerprint.protocol_version
-            );
-
-            // You can add custom logic here to block/allow based on TLS fingerprint
-            if fingerprint.cipher_suite.contains("WEAK") {
-                return Err("Weak cipher suite not allowed".to_string());
-            }
-        }
-
         // Log request details
         info!(
             "Request from {}: {} {}",
@@ -394,6 +444,9 @@ impl ApiGateway {
                 if let Some(service) = self.match_route(clean_path, &request.method) {
                     return Ok((service.host.clone(), service.port));
                 }
+            }
+            path if path.starts_with("/wallet-tracker") => {
+                return Ok(("localhost".to_string(), 8883));
             }
             path => {
                 if let Some(service) = self.match_route(path, &request.method) {
@@ -520,6 +573,7 @@ impl ApiGateway {
         // Remove sensitive headers from upstream
         response.headers.remove("server");
         response.headers.remove("x-powered-by");
+        response.headers.remove("alt-svc");
 
         // Log response
         info!(
@@ -552,7 +606,7 @@ impl ApiGateway {
             http_response.push_str(&format!("{}: {}\r\n", key, value));
         }
 
-        http_response.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+        // http_response.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
         http_response.push_str("\r\n");
 
         stream.write_all(http_response.as_bytes()).await?;
@@ -760,8 +814,16 @@ impl ApiGateway {
                     info!("New HTTP connection from: {}, redirecting to HTTPS", addr);
                     // Jalankan di thread terpisah agar tidak memblokir loop utama
                     tokio::spawn(async move {
-                        let response = b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://localhost:8443/\r\n\r\n";
-                        if let Err(e) = stream.write_all(response).await {
+                        let destination_path = extract_path(&mut stream).await;
+                        info!("Host: {:?}", stream.local_addr().unwrap().ip());
+                        // contoh redirect
+                        let response = format!(
+                            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{}:{}{}\r\n\r\n",
+                            stream.local_addr().unwrap().ip(),
+                            port + 363,
+                            destination_path
+                        );
+                        if let Err(e) = stream.write_all(response.as_bytes()).await {
                             error!("Failed to send redirect response: {}", e);
                         }
                     });
@@ -782,7 +844,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gateway = ApiGateway::new();
 
     info!("Starting Rust API Gateway with Progressive Ban System...");
-    gateway.start(8080).await;
+    let _ = gateway.start(8080).await;
 
     Ok(())
 }
