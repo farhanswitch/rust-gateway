@@ -448,6 +448,9 @@ impl ApiGateway {
             path if path.starts_with("/wallet-tracker") => {
                 return Ok(("localhost".to_string(), 8883));
             }
+            path if path.starts_with("/api/webservice") => {
+                return Ok(("localhost".to_string(), 10011));
+            }
             path => {
                 if let Some(service) = self.match_route(path, &request.method) {
                     return Ok((service.host.clone(), service.port));
@@ -763,7 +766,11 @@ impl ApiGateway {
     }
 
     // Start the gateway server
-    pub async fn start(self, port: u16) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn start(
+        self,
+        port: u16,
+        port_tls: u16,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Setup TLS
         let tls_config = Self::load_tls_config()?;
         let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
@@ -773,8 +780,8 @@ impl ApiGateway {
         info!("API Gateway HTTP server listening on port {}", port);
 
         // Start HTTPS server (port 443)
-        let https_listener = TcpListener::bind(format!("0.0.0.0:{}", port + 363)).await?;
-        info!("API Gateway HTTPS server listening on port {}", port + 363);
+        let https_listener = TcpListener::bind(format!("0.0.0.0:{}", port_tls)).await?;
+        info!("API Gateway HTTPS server listening on port {}", port_tls);
 
         // Handle HTTPS connections
         let gateway_clone = Arc::new(self);
@@ -820,7 +827,7 @@ impl ApiGateway {
                         let response = format!(
                             "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{}:{}{}\r\n\r\n",
                             stream.local_addr().unwrap().ip(),
-                            port + 363,
+                            port_tls,
                             destination_path
                         );
                         if let Err(e) = stream.write_all(response.as_bytes()).await {
@@ -844,7 +851,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gateway = ApiGateway::new();
 
     info!("Starting Rust API Gateway with Progressive Ban System...");
-    let _ = gateway.start(8080).await;
+    let _ = gateway.start(8080, 8443).await;
 
     Ok(())
 }
