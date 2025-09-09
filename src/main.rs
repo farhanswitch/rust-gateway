@@ -76,6 +76,7 @@ pub struct GatewayRequest {
 #[derive(Debug, Clone)]
 pub struct GatewayResponse {
     pub status_code: u16,
+    pub status_text: String, // Tambahkan status text
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
 }
@@ -210,12 +211,12 @@ impl ApiGateway {
         }
     }
 
-    // Parse HTTP request
+    // Parse HTTP request dengan buffer yang lebih besar
     async fn parse_request(
         &self,
         stream: &mut TlsStream<TcpStream>,
     ) -> Result<GatewayRequest, Box<dyn std::error::Error + Send + Sync>> {
-        let mut buffer = vec![0; 8192];
+        let mut buffer = vec![0; 16384]; // Increased buffer size
         let bytes_read = stream.read(&mut buffer).await?;
         buffer.truncate(bytes_read);
 
@@ -274,14 +275,14 @@ impl ApiGateway {
     // Enhanced filter request with progressive ban system
     pub async fn filter_request(&self, request: &mut GatewayRequest) -> Result<bool, String> {
         let mut client_ip = request.client_addr.ip().to_string();
-        let mut ja3_str: String = request.client_addr.ip().to_string();
-        let mut ja3_hash: String = "".to_string();
 
         let mut request_user_agent = "UA";
         if let Some(ua) = request.headers.get("user-agent") {
             request_user_agent = &ua;
         };
         // TLS Fingerprint validation (example)
+        let mut ja3_str: String = request.client_addr.ip().to_string();
+        let mut ja3_hash: String = "".to_string();
         if let Some(ref fingerprint) = request.tls_fingerprint {
             ja3_str = fingerprint.to_ja3_string();
             ja3_hash = fingerprint.to_ja3_hash();
@@ -461,7 +462,7 @@ impl ApiGateway {
         Err("No matching service found".to_string())
     }
 
-    // Forward request to upstream service
+    // FIXED: Forward request to upstream service dengan proper response handling dan decompression
     async fn forward_to_upstream(
         &self,
         request: &GatewayRequest,
@@ -476,12 +477,15 @@ impl ApiGateway {
         http_request.push_str(&format!("Host: {}\r\n", addr));
 
         for (key, value) in &request.headers {
-            if key != "host" {
-                // Don't duplicate host header
+            if key != "host" && key != "connection" && key != "accept-encoding" {
+                // Skip host, connection, and accept-encoding headers
                 http_request.push_str(&format!("{}: {}\r\n", key, value));
             }
         }
 
+        // Force no compression to avoid encoding issues
+        http_request.push_str("Accept-Encoding: identity\r\n");
+        http_request.push_str("Connection: close\r\n");
         http_request.push_str("\r\n");
 
         // Send request
@@ -490,34 +494,72 @@ impl ApiGateway {
             stream.write_all(&request.body).await?;
         }
 
-        // Read response
-        let mut buffer = vec![0; 8192];
-        let bytes_read = stream.read(&mut buffer).await?;
-        buffer.truncate(bytes_read);
+        // Read COMPLETE response with proper handling
+        let mut response_data = Vec::new();
+        let mut temp_buffer = vec![0; 8192];
 
-        let response_str = String::from_utf8_lossy(&buffer);
-        let lines: Vec<&str> = response_str.lines().collect();
+        // Read all data until connection closes
+        loop {
+            match stream.read(&mut temp_buffer).await {
+                Ok(0) => break, // Connection closed
+                Ok(n) => {
+                    response_data.extend_from_slice(&temp_buffer[..n]);
+                }
+                Err(e) => {
+                    // If we have data, continue parsing, otherwise return error
+                    if response_data.is_empty() {
+                        return Err(format!("Failed to read response: {}", e).into());
+                    }
+                    break;
+                }
+            }
+        }
 
-        if lines.is_empty() {
+        if response_data.is_empty() {
             return Err("Empty response from upstream".into());
+        }
+
+        // Find header/body separator using binary search
+        let header_end_pattern = b"\r\n\r\n";
+        let mut header_end = 0;
+
+        for i in 0..response_data.len().saturating_sub(3) {
+            if &response_data[i..i + 4] == header_end_pattern {
+                header_end = i;
+                break;
+            }
+        }
+
+        if header_end == 0 {
+            return Err("Invalid HTTP response format".into());
+        }
+
+        // Parse headers from binary data
+        let headers_bytes = &response_data[..header_end];
+        let headers_str = String::from_utf8_lossy(headers_bytes);
+        let body_start_index = header_end + 4; // "\r\n\r\n" = 4 bytes
+
+        let lines: Vec<&str> = headers_str.lines().collect();
+        if lines.is_empty() {
+            return Err("No status line in response".into());
         }
 
         // Parse status line
         let status_line_parts: Vec<&str> = lines[0].split_whitespace().collect();
-        let status_code = status_line_parts
-            .get(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(500);
+        if status_line_parts.len() < 2 {
+            return Err("Invalid status line".into());
+        }
+
+        let status_code = status_line_parts[1].parse::<u16>().unwrap_or(500);
+        let status_text = if status_line_parts.len() > 2 {
+            status_line_parts[2..].join(" ")
+        } else {
+            "Unknown".to_string()
+        };
 
         // Parse response headers
         let mut headers = HashMap::new();
-        let mut body_start = 0;
-
-        for (i, line) in lines.iter().enumerate().skip(1) {
-            if line.is_empty() {
-                body_start = i + 1;
-                break;
-            }
+        for line in lines.iter().skip(1) {
             if let Some(colon_pos) = line.find(':') {
                 let key = line[..colon_pos].trim().to_lowercase();
                 let value = line[colon_pos + 1..].trim().to_string();
@@ -525,18 +567,79 @@ impl ApiGateway {
             }
         }
 
-        // Parse response body
-        let body = if body_start < lines.len() {
-            lines[body_start..].join("\n").into_bytes()
+        // Extract body as raw bytes
+        let mut body = if body_start_index < response_data.len() {
+            response_data[body_start_index..].to_vec()
         } else {
             Vec::new()
         };
 
+        // Handle potential compression (fallback if upstream still sends compressed data)
+        if let Some(encoding) = headers.get("content-encoding") {
+            match encoding.as_str() {
+                "gzip" => {
+                    body = self.decompress_gzip(&body)?;
+                    info!(
+                        "Decompressed gzip response from {} bytes",
+                        response_data.len() - body_start_index
+                    );
+                }
+                "deflate" => {
+                    body = self.decompress_deflate(&body)?;
+                    info!(
+                        "Decompressed deflate response from {} bytes",
+                        response_data.len() - body_start_index
+                    );
+                }
+                "br" => {
+                    info!("Brotli compression detected but not supported, keeping raw data");
+                }
+                _ => {
+                    info!("Unknown encoding: {}, keeping raw data", encoding);
+                }
+            }
+        }
+
+        info!(
+            "Upstream response - Status: {}, Body size: {} bytes",
+            status_code,
+            body.len()
+        );
+
         Ok(GatewayResponse {
             status_code,
+            status_text,
             headers,
             body,
         })
+    }
+
+    // Helper function to decompress gzip data
+    fn decompress_gzip(
+        &self,
+        data: &[u8],
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let mut decoder = GzDecoder::new(data);
+        let mut decompressed = Vec::new();
+        decoder.read_to_end(&mut decompressed)?;
+        Ok(decompressed)
+    }
+
+    // Helper function to decompress deflate data
+    fn decompress_deflate(
+        &self,
+        data: &[u8],
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read;
+
+        let mut decoder = DeflateDecoder::new(data);
+        let mut decompressed = Vec::new();
+        decoder.read_to_end(&mut decompressed)?;
+        Ok(decompressed)
     }
 
     // Response filter - modify response before sending to client
@@ -573,48 +676,68 @@ impl ApiGateway {
             .headers
             .insert("x-gateway".to_string(), "RustApiGateway/1.0".to_string());
 
-        // Remove sensitive headers from upstream
+        // Remove problematic headers that might cause encoding issues
         response.headers.remove("server");
         response.headers.remove("x-powered-by");
         response.headers.remove("alt-svc");
+        response.headers.remove("transfer-encoding"); // Remove chunked encoding
+        response.headers.remove("content-encoding"); // Remove compression encoding
+
+        // Ensure Content-Length is set correctly
+        response.headers.insert(
+            "content-length".to_string(),
+            response.body.len().to_string(),
+        );
 
         // Log response
         info!(
-            "Response to {}: {} - Status: {}",
+            "Response to {}: {} - Status: {}, Body size: {} bytes",
             request.client_addr.ip(),
             request.path,
-            response.status_code
+            response.status_code,
+            response.body.len()
         );
-
-        // Modify response based on content type or other criteria
-        if let Some(content_type) = response.headers.get("content-type") {
-            if content_type.contains("application/json") {
-                // Could modify JSON responses here if needed
-                // For example, add metadata or filter sensitive data
-            }
-        }
 
         Ok(())
     }
 
-    // Send response to client
+    // FIXED: Send response to client dengan proper HTTP format
     async fn send_response(
         &self,
         stream: &mut TlsStream<TcpStream>,
         response: &GatewayResponse,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut http_response = format!("HTTP/1.1 {} OK\r\n", response.status_code);
+        let status_text = if response.status_text.is_empty() {
+            match response.status_code {
+                200 => "OK",
+                404 => "Not Found",
+                500 => "Internal Server Error",
+                502 => "Bad Gateway",
+                429 => "Too Many Requests",
+                _ => "Unknown",
+            }
+        } else {
+            &response.status_text
+        };
 
+        let mut http_response = format!("HTTP/1.1 {} {}\r\n", response.status_code, status_text);
+
+        // Add all headers
         for (key, value) in &response.headers {
             http_response.push_str(&format!("{}: {}\r\n", key, value));
         }
 
-        // http_response.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
         http_response.push_str("\r\n");
 
+        // Send headers first
         stream.write_all(http_response.as_bytes()).await?;
-        stream.write_all(&response.body).await?;
 
+        // Then send body
+        if !response.body.is_empty() {
+            stream.write_all(&response.body).await?;
+        }
+
+        stream.flush().await?;
         Ok(())
     }
 
@@ -628,6 +751,7 @@ impl ApiGateway {
         let error_body = format!(r#"{{"error": "{}", "status": {}}}"#, message, status_code);
         let mut response = GatewayResponse {
             status_code,
+            status_text: "Error".to_string(),
             headers: HashMap::new(),
             body: error_body.into_bytes(),
         };
@@ -635,6 +759,11 @@ impl ApiGateway {
         response
             .headers
             .insert("content-type".to_string(), "application/json".to_string());
+        response.headers.insert(
+            "content-length".to_string(),
+            response.body.len().to_string(),
+        );
+
         self.send_response(stream, &response).await
     }
 
@@ -654,6 +783,7 @@ impl ApiGateway {
             if request.path == "/health" {
                 let health_response = GatewayResponse {
                     status_code: 200,
+                    status_text: "OK".to_string(),
                     headers: {
                         let mut headers = HashMap::new();
                         headers.insert("content-type".to_string(), "application/json".to_string());
@@ -666,6 +796,7 @@ impl ApiGateway {
             } else if request.path == "/hello" {
                 let health_response = GatewayResponse {
                     status_code: 200,
+                    status_text: "OK".to_string(),
                     headers: {
                         let mut headers = HashMap::new();
                         headers.insert("content-type".to_string(), "application/json".to_string());
@@ -674,6 +805,30 @@ impl ApiGateway {
                     body: r#"{"message": "hello world", "solarSystem": "proximaCentauri"}"#.into(),
                 };
                 self.send_response(&mut stream, &health_response).await?;
+                return Ok(());
+            } else if request.method == "OPTIONS" {
+                // Handle CORS preflight requests
+                let options_response = GatewayResponse {
+                    status_code: 200,
+                    status_text: "OK".to_string(),
+                    headers: {
+                        let mut headers = HashMap::new();
+                        headers.insert("access-control-allow-origin".to_string(), "*".to_string());
+                        headers.insert(
+                            "access-control-allow-methods".to_string(),
+                            "GET, POST, PUT, DELETE, OPTIONS".to_string(),
+                        );
+                        headers.insert(
+                            "access-control-allow-headers".to_string(),
+                            "Content-Type, Authorization, Accept-Encoding, User-Agent".to_string(),
+                        );
+                        headers.insert("access-control-max-age".to_string(), "86400".to_string());
+                        headers.insert("content-length".to_string(), "0".to_string());
+                        headers
+                    },
+                    body: Vec::new(),
+                };
+                self.send_response(&mut stream, &options_response).await?;
                 return Ok(());
             }
 
@@ -689,7 +844,8 @@ impl ApiGateway {
             // Forward to upstream
             let mut response = match self.forward_to_upstream(&request, &host, port).await {
                 Ok(response) => response,
-                Err(_) => {
+                Err(e) => {
+                    error!("Upstream error: {}", e);
                     self.send_error(&mut stream, 502, "Upstream service unavailable")
                         .await?;
                     return Ok(());
@@ -825,7 +981,7 @@ impl ApiGateway {
                         info!("Host: {:?}", stream.local_addr().unwrap().ip());
                         // contoh redirect
                         let response = format!(
-                            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{}:{}{}\r\n\r\n",
+                            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{}:{}{}\r\nContent-Length: 0\r\n\r\n",
                             stream.local_addr().unwrap().ip(),
                             port_tls,
                             destination_path
