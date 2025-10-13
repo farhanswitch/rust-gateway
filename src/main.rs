@@ -3,14 +3,20 @@ use log::{error, info, warn};
 use rustls::{Certificate, PrivateKey, ServerConfig};
 use rustls_pemfile::{certs, pkcs8_private_keys};
 // use serde_json::Value;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::Client;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
+use std::io::Write;
 use std::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tokio_rustls::{server::TlsStream, TlsAcceptor}; // Diperlukan untuk HeaderName::from_str
 
 async fn extract_path(mut stream: &mut tokio::net::TcpStream) -> String {
     let mut buffer = [0; 1024];
@@ -32,6 +38,15 @@ async fn extract_path(mut stream: &mut tokio::net::TcpStream) -> String {
     }
     "".to_string()
 }
+// TLS Fingerprint structure
+#[derive(Debug, Clone)]
+pub struct TlsFingerprint {
+    pub cipher_suite: String,
+    pub protocol_version: String,
+    pub extensions: Vec<String>,
+    pub curve_groups: Vec<String>,
+    pub signature_algorithms: Vec<String>,
+}
 impl TlsFingerprint {
     pub fn to_ja3_string(&self) -> String {
         format!(
@@ -49,16 +64,6 @@ impl TlsFingerprint {
         let digest = md5::compute(ja3_str.as_bytes());
         format!("{:x}", digest)
     }
-}
-
-// TLS Fingerprint structure
-#[derive(Debug, Clone)]
-pub struct TlsFingerprint {
-    pub cipher_suite: String,
-    pub protocol_version: String,
-    pub extensions: Vec<String>,
-    pub curve_groups: Vec<String>,
-    pub signature_algorithms: Vec<String>,
 }
 
 // Request structure
@@ -133,11 +138,13 @@ pub struct ApiGateway {
     services: Arc<Vec<ServiceConfig>>,
     rate_limits: Arc<tokio::sync::Mutex<HashMap<String, RateLimitInfo>>>,
     max_requests_per_minute: usize,
+    http_client: Arc<Client>,
 }
 
 impl ApiGateway {
     pub fn new() -> Self {
         Self {
+            http_client: Arc::new(Client::new()),
             services: Arc::new(vec![
                 ServiceConfig {
                     name: "auth-service".to_string(),
@@ -187,7 +194,69 @@ impl ApiGateway {
             max_requests_per_minute: 60,
         }
     }
+    // Deteksi MIME type
+    fn get_mime_type(path: &str) -> String {
+        mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string()
+    }
 
+    // Compress dengan gzip
+    fn compress_gzip(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data)?;
+        encoder.finish()
+    }
+
+    // Handle static file requests
+    async fn handle_static_file(
+        &self,
+        path: &str,
+    ) -> Result<GatewayResponse, Box<dyn std::error::Error + Send + Sync>> {
+        let file_path = if let Some(stripped) = path.strip_prefix("/static") {
+            format!("./data{}", stripped)
+        } else {
+            return Err("Invalid static path".into());
+        };
+
+        info!("Attempting to serve static file: {}", file_path);
+
+        let file_content = match tokio::fs::read(&file_path).await {
+            Ok(content) => content,
+            Err(e) => {
+                warn!("File not found: {} - Error: {}", file_path, e);
+                return Err("File not found".into());
+            }
+        };
+
+        let compressed_content =
+            Self::compress_gzip(&file_content).map_err(|e| format!("Compression failed: {}", e))?;
+
+        let mime_type = Self::get_mime_type(&file_path);
+
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), mime_type);
+        headers.insert("content-encoding".to_string(), "gzip".to_string());
+        headers.insert(
+            "cache-control".to_string(),
+            "public, max-age=86400".to_string(),
+        );
+        headers.insert("Content-Encoding".to_string(), "gzip".to_string());
+
+        info!(
+            "Serving static file: {} ({} bytes -> {} bytes compressed)",
+            file_path,
+            file_content.len(),
+            compressed_content.len()
+        );
+
+        Ok(GatewayResponse {
+            status_text: "OK".to_string(),
+            status_code: 200,
+            headers,
+            body: compressed_content,
+        })
+    }
     // Extract TLS fingerprint from connection
     fn extract_tls_fingerprint(&self, stream: &TlsStream<TcpStream>) -> TlsFingerprint {
         let connection_info = stream.get_ref().1;
@@ -216,9 +285,22 @@ impl ApiGateway {
         &self,
         stream: &mut TlsStream<TcpStream>,
     ) -> Result<GatewayRequest, Box<dyn std::error::Error + Send + Sync>> {
-        let mut buffer = vec![0; 16384]; // Increased buffer size
+        let mut buffer = vec![0; 16384];
         let bytes_read = stream.read(&mut buffer).await?;
         buffer.truncate(bytes_read);
+
+        let header_end = buffer.windows(4).position(|w| w == b"\r\n\r\n");
+
+        if let Some(pos) = header_end {
+            let header_bytes = &buffer[..pos];
+            let body_bytes = &buffer[pos + 4..];
+
+            let header_str = String::from_utf8_lossy(header_bytes);
+            // lanjut parse header pakai header_str
+            let body = body_bytes.to_vec();
+        } else {
+            return Err("Invalid HTTP request (no header-body separator)".into());
+        }
 
         let request_str = String::from_utf8_lossy(&buffer);
         let lines: Vec<&str> = request_str.lines().collect();
@@ -449,6 +531,9 @@ impl ApiGateway {
             path if path.starts_with("/wallet-tracker") => {
                 return Ok(("localhost".to_string(), 8883));
             }
+            path if path.starts_with("/ipass/api") => {
+                return Ok(("localhost".to_string(), 7111));
+            }
             path if path.starts_with("/api/webservice") => {
                 return Ok(("localhost".to_string(), 10011));
             }
@@ -462,143 +547,63 @@ impl ApiGateway {
         Err("No matching service found".to_string())
     }
 
-    // FIXED: Forward request to upstream service dengan proper response handling dan decompression
     async fn forward_to_upstream(
         &self,
         request: &GatewayRequest,
         host: &str,
         port: u16,
     ) -> Result<GatewayResponse, Box<dyn std::error::Error + Send + Sync>> {
-        let addr = format!("{}:{}", host, port);
-        let mut stream = TcpStream::connect(&addr).await?;
+        let upstream_url = format!("http://{}:{}{}", host, port, request.path);
+        info!("Forwarding request to: {}", upstream_url);
 
-        // Build HTTP request
-        let mut http_request = format!("{} {} HTTP/1.1\r\n", request.method, request.path);
-        http_request.push_str(&format!("Host: {}\r\n", addr));
+        // 1. Buat HeaderMap kosong untuk reqwest.
+        let mut upstream_headers = HeaderMap::new();
 
+        // 2. Iterasi melalui header dari request asli.
         for (key, value) in &request.headers {
-            if key != "host" && key != "connection" && key != "accept-encoding" {
-                // Skip host, connection, and accept-encoding headers
-                http_request.push_str(&format!("{}: {}\r\n", key, value));
+            // Skip header yang dikelola oleh reqwest atau tidak relevan.
+            if key == "host" || key == "connection" {
+                continue;
+            }
+
+            // 3. Coba parse key dan value menjadi tipe header yang valid.
+            if let (Ok(header_name), Ok(header_value)) =
+                (HeaderName::from_str(key), HeaderValue::from_str(value))
+            {
+                upstream_headers.insert(header_name, header_value);
+            } else {
+                warn!("Invalid header skipped: {} = {}", key, value);
             }
         }
 
-        // Force no compression to avoid encoding issues
-        http_request.push_str("Accept-Encoding: identity\r\n");
-        http_request.push_str("Connection: close\r\n");
-        http_request.push_str("\r\n");
+        // Membuat request baru ke upstream menggunakan HeaderMap yang sudah kita buat
+        let upstream_request = self
+            .http_client
+            .request(request.method.parse()?, &upstream_url)
+            .headers(upstream_headers) // Gunakan HeaderMap yang sudah valid
+            .body(request.body.clone());
 
-        // Send request
-        stream.write_all(http_request.as_bytes()).await?;
-        if !request.body.is_empty() {
-            stream.write_all(&request.body).await?;
-        }
+        // Mengirim request dan menunggu response
+        let upstream_response = upstream_request.send().await?;
 
-        // Read COMPLETE response with proper handling
-        let mut response_data = Vec::new();
-        let mut temp_buffer = vec![0; 8192];
+        // Mendapatkan status dan headers dari response upstream
+        let status_code = upstream_response.status().as_u16();
+        let status_text = upstream_response
+            .status()
+            .canonical_reason()
+            .unwrap_or("Unknown")
+            .to_string();
 
-        // Read all data until connection closes
-        loop {
-            match stream.read(&mut temp_buffer).await {
-                Ok(0) => break, // Connection closed
-                Ok(n) => {
-                    response_data.extend_from_slice(&temp_buffer[..n]);
-                }
-                Err(e) => {
-                    // If we have data, continue parsing, otherwise return error
-                    if response_data.is_empty() {
-                        return Err(format!("Failed to read response: {}", e).into());
-                    }
-                    break;
-                }
-            }
-        }
-
-        if response_data.is_empty() {
-            return Err("Empty response from upstream".into());
-        }
-
-        // Find header/body separator using binary search
-        let header_end_pattern = b"\r\n\r\n";
-        let mut header_end = 0;
-
-        for i in 0..response_data.len().saturating_sub(3) {
-            if &response_data[i..i + 4] == header_end_pattern {
-                header_end = i;
-                break;
-            }
-        }
-
-        if header_end == 0 {
-            return Err("Invalid HTTP response format".into());
-        }
-
-        // Parse headers from binary data
-        let headers_bytes = &response_data[..header_end];
-        let headers_str = String::from_utf8_lossy(headers_bytes);
-        let body_start_index = header_end + 4; // "\r\n\r\n" = 4 bytes
-
-        let lines: Vec<&str> = headers_str.lines().collect();
-        if lines.is_empty() {
-            return Err("No status line in response".into());
-        }
-
-        // Parse status line
-        let status_line_parts: Vec<&str> = lines[0].split_whitespace().collect();
-        if status_line_parts.len() < 2 {
-            return Err("Invalid status line".into());
-        }
-
-        let status_code = status_line_parts[1].parse::<u16>().unwrap_or(500);
-        let status_text = if status_line_parts.len() > 2 {
-            status_line_parts[2..].join(" ")
-        } else {
-            "Unknown".to_string()
-        };
-
-        // Parse response headers
         let mut headers = HashMap::new();
-        for line in lines.iter().skip(1) {
-            if let Some(colon_pos) = line.find(':') {
-                let key = line[..colon_pos].trim().to_lowercase();
-                let value = line[colon_pos + 1..].trim().to_string();
-                headers.insert(key, value);
+        for (key, value) in upstream_response.headers().iter() {
+            // Perlu konversi balik dari HeaderMap reqwest ke HashMap<String, String>
+            if let Ok(value_str) = value.to_str() {
+                headers.insert(key.to_string(), value_str.to_string());
             }
         }
 
-        // Extract body as raw bytes
-        let mut body = if body_start_index < response_data.len() {
-            response_data[body_start_index..].to_vec()
-        } else {
-            Vec::new()
-        };
-
-        // Handle potential compression (fallback if upstream still sends compressed data)
-        if let Some(encoding) = headers.get("content-encoding") {
-            match encoding.as_str() {
-                "gzip" => {
-                    body = self.decompress_gzip(&body)?;
-                    info!(
-                        "Decompressed gzip response from {} bytes",
-                        response_data.len() - body_start_index
-                    );
-                }
-                "deflate" => {
-                    body = self.decompress_deflate(&body)?;
-                    info!(
-                        "Decompressed deflate response from {} bytes",
-                        response_data.len() - body_start_index
-                    );
-                }
-                "br" => {
-                    info!("Brotli compression detected but not supported, keeping raw data");
-                }
-                _ => {
-                    info!("Unknown encoding: {}, keeping raw data", encoding);
-                }
-            }
-        }
+        // Mendapatkan body sebagai bytes
+        let body = upstream_response.bytes().await?.to_vec();
 
         info!(
             "Upstream response - Status: {}, Body size: {} bytes",
@@ -778,9 +783,27 @@ impl ApiGateway {
                 self.send_error(&mut stream, 429, &error_msg).await?;
                 return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
             }
-
+            // Handle static file requests
+            if request.path.starts_with("/static") {
+                match self.handle_static_file(&request.path).await {
+                    Ok(mut response) => {
+                        if let Err(error_msg) = self.filter_response(&request, &mut response).await
+                        {
+                            self.send_error(&mut stream, 500, &error_msg).await?;
+                            return Ok(());
+                        }
+                        self.send_response(&mut stream, &response).await?;
+                        self.log_transaction(&request, &response).await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        self.send_error(&mut stream, 404, "File not found").await?;
+                        return Ok(());
+                    }
+                }
+            }
             // Handle special cases
-            if request.path == "/health" {
+            else if request.path == "/health" {
                 let health_response = GatewayResponse {
                     status_code: 200,
                     status_text: "OK".to_string(),
@@ -1007,7 +1030,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gateway = ApiGateway::new();
 
     info!("Starting Rust API Gateway with Progressive Ban System...");
-    let _ = gateway.start(8080, 8443).await;
+    let _ = gateway.start(80, 443).await;
 
     Ok(())
 }
