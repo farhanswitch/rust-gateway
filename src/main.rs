@@ -889,6 +889,63 @@ impl ApiGateway {
             return;
         }
         let mut request = request_result.unwrap();
+        // Prioritaskan penanganan untuk file statis sebelum routing lainnya.
+        if request.path.starts_with("/static") {
+            info!("Static file request detected: {}", request.path);
+            match self.handle_static_file(&request.path).await {
+                Ok(mut response) => {
+                    // Jalankan filter respons (untuk menambahkan header, dll)
+                    if let Err(e) = self.filter_response(&request, &mut response).await {
+                        error!("Error filtering static file response: {}", e);
+                        // Kirim error jika filter gagal, meskipun jarang terjadi
+                        let _ = self
+                            .send_error(&mut stream, 500, "Internal Server Error")
+                            .await;
+                        return;
+                    }
+                    // Kirim respons file statis ke klien
+                    if let Err(e) = self.send_response(&mut stream, &response).await {
+                        error!("Failed to send static file response: {}", e);
+                    }
+                    self.log_transaction(&request, &response).await;
+                }
+                Err(_) => {
+                    // Jika file tidak ditemukan, kirim error 404
+                    if let Err(e) = self
+                        .send_error(&mut stream, 404, "Static file not found")
+                        .await
+                    {
+                        error!("Failed to send 404 error for static file: {}", e);
+                    }
+                }
+            }
+            return; // Penting: Hentikan eksekusi lebih lanjut untuk koneksi ini
+        }
+        // =================== PERUBAHAN SELESAI DI SINI ===================
+
+        // Cek apakah ada rute yang cocok untuk WebSocket atau API
+        let matched_route = self.match_route(&request.path, &request.method);
+
+        // Cek header untuk permintaan upgrade WebSocket
+        let is_upgrade_request = request
+            .headers
+            .get("upgrade")
+            .map_or(false, |v| v.eq_ignore_ascii_case("websocket"))
+            && request
+                .headers
+                .get("connection")
+                .map_or(false, |v| v.to_lowercase().contains("upgrade"));
+
+        // KONDISI WEBSOCKET: Jika rute ditemukan, rute itu untuk websocket, DAN header-nya benar
+        if let Some((_service, route)) = matched_route {
+            if route.is_websocket && is_upgrade_request {
+                info!("Detected WebSocket upgrade request for route pattern '{}', handing over to proxy.", route.pattern);
+                if let Err(e) = self.proxy_websocket(stream, &request).await {
+                    error!("WebSocket proxy error: {}", e);
+                }
+                return; // Selesai, koneksi ini ditangani oleh proxy
+            }
+        }
 
         // Cek apakah ada rute yang cocok
         let matched_route = self.match_route(&request.path, &request.method);
