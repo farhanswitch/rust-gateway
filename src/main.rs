@@ -3,9 +3,12 @@ use log::{error, info, warn};
 use rustls::{Certificate, PrivateKey, ServerConfig};
 use rustls_pemfile::{certs, pkcs8_private_keys};
 // use serde_json::Value;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -187,6 +190,67 @@ impl ApiGateway {
         }
     }
 
+    // Deteksi MIME type
+    fn get_mime_type(path: &str) -> String {
+        mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string()
+    }
+
+    // Compress dengan gzip
+    fn compress_gzip(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data)?;
+        encoder.finish()
+    }
+
+    // Handle static file requests
+    async fn handle_static_file(
+        &self,
+        path: &str,
+    ) -> Result<GatewayResponse, Box<dyn std::error::Error + Send + Sync>> {
+        let file_path = if let Some(stripped) = path.strip_prefix("/static") {
+            format!("./data{}", stripped)
+        } else {
+            return Err("Invalid static path".into());
+        };
+
+        info!("Attempting to serve static file: {}", file_path);
+
+        let file_content = match tokio::fs::read(&file_path).await {
+            Ok(content) => content,
+            Err(e) => {
+                warn!("File not found: {} - Error: {}", file_path, e);
+                return Err("File not found".into());
+            }
+        };
+
+        let compressed_content =
+            Self::compress_gzip(&file_content).map_err(|e| format!("Compression failed: {}", e))?;
+
+        let mime_type = Self::get_mime_type(&file_path);
+
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), mime_type);
+        headers.insert("content-encoding".to_string(), "gzip".to_string());
+        headers.insert(
+            "cache-control".to_string(),
+            "public, max-age=86400".to_string(),
+        );
+
+        info!(
+            "Serving static file: {} ({} bytes -> {} bytes compressed)",
+            file_path,
+            file_content.len(),
+            compressed_content.len()
+        );
+
+        Ok(GatewayResponse {
+            status_code: 200,
+            headers,
+            body: compressed_content,
+        })
+    }
     // Extract TLS fingerprint from connection
     fn extract_tls_fingerprint(&self, stream: &TlsStream<TcpStream>) -> TlsFingerprint {
         let connection_info = stream.get_ref().1;
@@ -672,6 +736,25 @@ impl ApiGateway {
                 };
                 self.send_response(&mut stream, &health_response).await?;
                 return Ok(());
+            }
+            // Handle static file requests
+            else if request.path.starts_with("/static") {
+                match self.handle_static_file(&request.path).await {
+                    Ok(mut response) => {
+                        if let Err(error_msg) = self.filter_response(&request, &mut response).await
+                        {
+                            self.send_error(&mut stream, 500, &error_msg).await?;
+                            return Ok(());
+                        }
+                        self.send_response(&mut stream, &response).await?;
+                        self.log_transaction(&request, &response).await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        self.send_error(&mut stream, 404, "File not found").await?;
+                        return Ok(());
+                    }
+                }
             }
 
             // Get upstream peer
