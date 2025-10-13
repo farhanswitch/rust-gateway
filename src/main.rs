@@ -1,12 +1,10 @@
-use log::{error, info, warn};
-// use regex::Regex;
-use rustls::{Certificate, PrivateKey, ServerConfig};
-use rustls_pemfile::{certs, pkcs8_private_keys};
-// use serde_json::Value;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use log::{error, info, warn};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
+use rustls::{Certificate, PrivateKey, ServerConfig};
+use rustls_pemfile::{certs, pkcs8_private_keys};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -16,29 +14,22 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{server::TlsStream, TlsAcceptor}; // Diperlukan untuk HeaderName::from_str
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
-async fn extract_path(mut stream: &mut tokio::net::TcpStream) -> String {
+async fn extract_path(stream: &mut tokio::net::TcpStream) -> String {
     let mut buffer = [0; 1024];
-
-    // Async read
-    let n = stream.read(&mut buffer).await.unwrap();
-
-    // Convert ke String hanya bagian yang terbaca
-    let request = String::from_utf8_lossy(&buffer[..n]);
-
-    // Ambil baris pertama (request line)
-    if let Some(first_line) = request.lines().next() {
-        // Format: GET /path?query HTTP/1.1
-        let parts: Vec<&str> = first_line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            let path = parts[1];
-            return path.to_string();
+    if let Ok(n) = stream.read(&mut buffer).await {
+        let request = String::from_utf8_lossy(&buffer[..n]);
+        if let Some(first_line) = request.lines().next() {
+            let parts: Vec<&str> = first_line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                return parts[1].to_string();
+            }
         }
     }
     "".to_string()
 }
-// TLS Fingerprint structure
+
 #[derive(Debug, Clone)]
 pub struct TlsFingerprint {
     pub cipher_suite: String,
@@ -47,6 +38,7 @@ pub struct TlsFingerprint {
     pub curve_groups: Vec<String>,
     pub signature_algorithms: Vec<String>,
 }
+
 impl TlsFingerprint {
     pub fn to_ja3_string(&self) -> String {
         format!(
@@ -66,7 +58,6 @@ impl TlsFingerprint {
     }
 }
 
-// Request structure
 #[derive(Debug, Clone)]
 pub struct GatewayRequest {
     pub method: String,
@@ -77,16 +68,14 @@ pub struct GatewayRequest {
     pub tls_fingerprint: Option<TlsFingerprint>,
 }
 
-// Response structure
 #[derive(Debug, Clone)]
 pub struct GatewayResponse {
     pub status_code: u16,
-    pub status_text: String, // Tambahkan status text
+    pub status_text: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
 }
 
-// Service configuration
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
     pub name: String,
@@ -106,8 +95,8 @@ pub struct RouteConfig {
 struct RateLimitInfo {
     requests: Vec<std::time::Instant>,
     ban_expires_at: Option<std::time::Instant>,
-    ban_level: u32,              // Level ban untuk progressive punishment
-    abuse_count_during_ban: u32, // Counter abuse selama ban
+    ban_level: u32,
+    abuse_count_during_ban: u32,
 }
 
 impl RateLimitInfo {
@@ -120,25 +109,22 @@ impl RateLimitInfo {
         }
     }
 
-    // Hitung durasi ban berdasarkan level
     fn calculate_ban_duration(&self) -> std::time::Duration {
         match self.ban_level {
-            0 => std::time::Duration::from_secs(60),   // 1 menit
-            1 => std::time::Duration::from_secs(300),  // 5 menit
-            2 => std::time::Duration::from_secs(900),  // 15 menit
-            3 => std::time::Duration::from_secs(1800), // 30 menit
-            4 => std::time::Duration::from_secs(3600), // 1 jam
-            _ => std::time::Duration::from_secs(7200), // 2 jam (maksimum)
+            0 => std::time::Duration::from_secs(60),
+            1 => std::time::Duration::from_secs(300),
+            2 => std::time::Duration::from_secs(900),
+            3 => std::time::Duration::from_secs(1800),
+            4 => std::time::Duration::from_secs(3600),
+            _ => std::time::Duration::from_secs(7200),
         }
     }
 }
 
-// Main Gateway struct
 #[derive(Clone)]
 pub struct ApiGateway {
     services: Arc<Vec<ServiceConfig>>,
     rate_limits: Arc<tokio::sync::Mutex<HashMap<String, RateLimitInfo>>>,
-    max_requests_per_minute: usize,
     http_client: Arc<Client>,
 }
 
@@ -150,21 +136,21 @@ impl ApiGateway {
                 ServiceConfig {
                     name: "websocket-service".to_string(),
                     host: "127.0.0.1".to_string(),
-                    port: 9911, // Port untuk WebSocket biasa
+                    port: 9911,
                     routes: vec![RouteConfig {
-                        pattern: "/ws/chat".to_string(), // Path untuk websocket biasa
+                        pattern: "/ws/chat".to_string(),
                         method: "GET".to_string(),
-                        is_websocket: true, // Tandai sebagai rute websocket
+                        is_websocket: true,
                     }],
                 },
                 ServiceConfig {
                     name: "socketio-service".to_string(),
                     host: "127.0.0.1".to_string(),
-                    port: 9912, // Ganti dengan port server Socket.IO Anda
+                    port: 9912,
                     routes: vec![RouteConfig {
-                        pattern: "/sio/server/".to_string(), // Path untuk Socket.IO
+                        pattern: "/sio/server/".to_string(),
                         method: "GET".to_string(),
-                        is_websocket: true, // Tandai juga sebagai rute websocket
+                        is_websocket: true,
                     }],
                 },
                 ServiceConfig {
@@ -218,10 +204,9 @@ impl ApiGateway {
                 },
             ]),
             rate_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            max_requests_per_minute: 60,
         }
     }
-    // Deteksi MIME type
+
     fn get_mime_type(path: &str) -> String {
         mime_guess::from_path(path)
             .first_or_octet_stream()
@@ -235,11 +220,9 @@ impl ApiGateway {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("Attempting to proxy WebSocket for path: {}", request.path);
 
-        // Dapatkan alamat upstream server WebSocket dari routing yang sudah ada
         let (host, port) = self.upstream_peer(request).await?;
         let upstream_addr = format!("{}:{}", host, port);
 
-        // Buka koneksi TCP baru ke server WebSocket tujuan
         let mut upstream_stream = match TcpStream::connect(&upstream_addr).await {
             Ok(stream) => {
                 info!(
@@ -257,15 +240,12 @@ impl ApiGateway {
             }
         };
 
-        // Rekonstruksi permintaan HTTP upgrade awal untuk diteruskan ke server tujuan
-        // Ini penting untuk proses handshake WebSocket
         let mut initial_request = format!("{} {} HTTP/1.1\r\n", request.method, request.path);
         for (key, value) in &request.headers {
             initial_request.push_str(&format!("{}: {}\r\n", key, value));
         }
         initial_request.push_str("\r\n");
 
-        // Kirim permintaan handshake ke upstream
         upstream_stream
             .write_all(initial_request.as_bytes())
             .await?;
@@ -274,8 +254,6 @@ impl ApiGateway {
             upstream_addr
         );
 
-        // Setelah handshake, salin data secara dua arah antara klien dan server
-        // Ini adalah inti dari fungsi proxy
         match tokio::io::copy_bidirectional(&mut client_stream, &mut upstream_stream).await {
             Ok((from_client, from_upstream)) => {
                 info!(
@@ -290,14 +268,13 @@ impl ApiGateway {
 
         Ok(())
     }
-    // Compress dengan gzip
+
     fn compress_gzip(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(data)?;
         encoder.finish()
     }
 
-    // Handle static file requests
     async fn handle_static_file(
         &self,
         path: &str,
@@ -330,7 +307,6 @@ impl ApiGateway {
             "cache-control".to_string(),
             "public, max-age=86400".to_string(),
         );
-        headers.insert("Content-Encoding".to_string(), "gzip".to_string());
 
         info!(
             "Serving static file: {} ({} bytes -> {} bytes compressed)",
@@ -346,7 +322,7 @@ impl ApiGateway {
             body: compressed_content,
         })
     }
-    // Extract TLS fingerprint from connection
+
     fn extract_tls_fingerprint(&self, stream: &TlsStream<TcpStream>) -> TlsFingerprint {
         let connection_info = stream.get_ref().1;
 
@@ -363,13 +339,12 @@ impl ApiGateway {
         TlsFingerprint {
             cipher_suite,
             protocol_version,
-            extensions: vec![], // Would need deeper TLS inspection
+            extensions: vec![],
             curve_groups: vec![],
             signature_algorithms: vec![],
         }
     }
 
-    // Parse HTTP request dengan buffer yang lebih besar
     async fn parse_request(
         &self,
         stream: &mut TlsStream<TcpStream>,
@@ -378,18 +353,12 @@ impl ApiGateway {
         let bytes_read = stream.read(&mut buffer).await?;
         buffer.truncate(bytes_read);
 
-        let header_end = buffer.windows(4).position(|w| w == b"\r\n\r\n");
-
-        if let Some(pos) = header_end {
-            let header_bytes = &buffer[..pos];
+        let body = if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
             let body_bytes = &buffer[pos + 4..];
-
-            let header_str = String::from_utf8_lossy(header_bytes);
-            // lanjut parse header pakai header_str
-            let body = body_bytes.to_vec();
+            body_bytes.to_vec()
         } else {
             return Err("Invalid HTTP request (no header-body separator)".into());
-        }
+        };
 
         let request_str = String::from_utf8_lossy(&buffer);
         let lines: Vec<&str> = request_str.lines().collect();
@@ -398,7 +367,6 @@ impl ApiGateway {
             return Err("Empty request".into());
         }
 
-        // Parse request line
         let first_line_parts: Vec<&str> = lines[0].split_whitespace().collect();
         if first_line_parts.len() < 3 {
             return Err("Invalid request line".into());
@@ -407,13 +375,9 @@ impl ApiGateway {
         let method = first_line_parts[0].to_string();
         let path = first_line_parts[1].to_string();
 
-        // Parse headers
         let mut headers = HashMap::new();
-        let mut body_start = 0;
-
-        for (i, line) in lines.iter().enumerate().skip(1) {
+        for line in lines.iter().skip(1) {
             if line.is_empty() {
-                body_start = i + 1;
                 break;
             }
             if let Some(colon_pos) = line.find(':') {
@@ -422,13 +386,6 @@ impl ApiGateway {
                 headers.insert(key, value);
             }
         }
-
-        // Parse body
-        let body = if body_start < lines.len() {
-            lines[body_start..].join("\n").into_bytes()
-        } else {
-            Vec::new()
-        };
 
         let client_addr = stream.get_ref().0.peer_addr()?;
         let tls_fingerprint = Some(self.extract_tls_fingerprint(stream));
@@ -443,35 +400,26 @@ impl ApiGateway {
         })
     }
 
-    // Enhanced filter request with progressive ban system
     pub async fn filter_request(&self, request: &mut GatewayRequest) -> Result<bool, String> {
         let mut client_ip = request.client_addr.ip().to_string();
+        let request_user_agent = request
+            .headers
+            .get("user-agent")
+            .map_or("UA", |ua| ua.as_str());
 
-        let mut request_user_agent = "UA";
-        if let Some(ua) = request.headers.get("user-agent") {
-            request_user_agent = &ua;
-        };
-        // TLS Fingerprint validation (example)
-        let mut ja3_str: String = request.client_addr.ip().to_string();
-        let mut ja3_hash: String = "".to_string();
         if let Some(ref fingerprint) = request.tls_fingerprint {
-            ja3_str = fingerprint.to_ja3_string();
-            ja3_hash = fingerprint.to_ja3_hash();
-
-            info!(
-                "TLS Fingerprint (JA3) - String: {}, Hash: {}, String Identifier: {}",
-                ja3_str,
-                ja3_hash,
-                request.client_addr.ip().to_string() + request_user_agent + &ja3_hash
+            let ja3_hash = fingerprint.to_ja3_hash();
+            client_ip = format!(
+                "{}-{}-{}",
+                request.client_addr.ip(),
+                request_user_agent,
+                &ja3_hash
             );
-            client_ip =
-                request.client_addr.ip().to_string() + "-" + request_user_agent + "-" + &ja3_hash;
-            // You can add custom logic here to block/allow based on TLS fingerprint
             if fingerprint.cipher_suite.contains("WEAK") {
                 return Err("Weak cipher suite not allowed".to_string());
             }
         }
-        // Rate limiting dengan progressive ban
+
         {
             let mut rate_limits = self.rate_limits.lock().await;
             let rate_info = rate_limits
@@ -480,70 +428,52 @@ impl ApiGateway {
 
             let now = std::time::Instant::now();
 
-            // Cek apakah masih dalam periode ban
             if let Some(ban_expires_at) = rate_info.ban_expires_at {
                 if now < ban_expires_at {
-                    // Masih dibanned - hitung abuse selama ban
                     rate_info.abuse_count_during_ban += 1;
-
                     let remaining = ban_expires_at.duration_since(now).as_secs();
 
-                    // Jika abuse count mencapai threshold (misalnya setiap 50 request)
-                    // maka perpanjang ban dengan level yang lebih tinggi
                     if rate_info.abuse_count_during_ban % 50 == 0 {
                         rate_info.ban_level = std::cmp::min(rate_info.ban_level + 1, 5);
                         let additional_ban_duration = rate_info.calculate_ban_duration();
                         rate_info.ban_expires_at = Some(now + additional_ban_duration);
-
                         let new_remaining = additional_ban_duration.as_secs();
                         warn!(
-                            "IP {} escalated to ban level {} for continued abuse ({} requests during ban). New ban duration: {}s",
-                            client_ip, rate_info.ban_level, rate_info.abuse_count_during_ban, new_remaining
+                            "IP {} escalated to ban level {} for continued abuse. New ban duration: {}s",
+                            client_ip, rate_info.ban_level, new_remaining
                         );
-
                         return Err(format!(
                             "IP {} ban escalated to level {} ({}s). Stop abusing the system!",
                             client_ip, rate_info.ban_level, new_remaining
                         ));
                     }
-
-                    info!(
-                        "IP {} is still banned for {}s (abuse count during ban: {})",
-                        client_ip, remaining, rate_info.abuse_count_during_ban
-                    );
                     return Err(format!(
                         "IP {} is banned ({}s remaining, {} abuses during ban)",
                         client_ip, remaining, rate_info.abuse_count_during_ban
                     ));
                 } else {
-                    // Ban sudah berakhir - reset statistik
                     info!("IP {} ban expired, resetting stats", client_ip);
                     rate_info.ban_expires_at = None;
                     rate_info.requests.clear();
                     rate_info.abuse_count_during_ban = 0;
-                    // Ban level tidak di-reset agar ada efek jera
                 }
             }
 
-            // Bersihkan request lebih tua dari 5 detik
             let cutoff = now - std::time::Duration::from_secs(5);
             rate_info.requests.retain(|&time| time > cutoff);
-
-            // Tambahkan request baru
             rate_info.requests.push(now);
 
-            // Cek rate limit - kalau lebih dari 10 request dalam 5 detik
             if rate_info.requests.len() > 10 {
-                // Tentukan durasi ban berdasarkan level saat ini
                 let ban_duration = rate_info.calculate_ban_duration();
                 rate_info.ban_expires_at = Some(now + ban_duration);
-                rate_info.abuse_count_during_ban = 0; // Reset abuse counter untuk ban baru
+                rate_info.abuse_count_during_ban = 0;
 
                 warn!(
-                    "IP {} banned at level {} for {}s due to rate limit violation ({} requests in 5s)",
-                    client_ip, rate_info.ban_level, ban_duration.as_secs(), rate_info.requests.len()
+                    "IP {} banned at level {} for {}s due to rate limit violation",
+                    client_ip,
+                    rate_info.ban_level,
+                    ban_duration.as_secs()
                 );
-
                 return Err(format!(
                     "Rate limit exceeded! Banned for {}s (level {})",
                     ban_duration.as_secs(),
@@ -552,28 +482,22 @@ impl ApiGateway {
             }
         }
 
-        // Authentication check for protected routes
         if request.path.starts_with("/users") && request.method != "GET" {
             if !request.headers.contains_key("authorization") {
                 return Err("Missing authorization header".to_string());
             }
         }
 
-        // Log request details
         info!(
             "Request from {}: {} {}",
             client_ip, request.method, request.path
         );
-
-        Ok(true) // Allow request to continue
+        Ok(true)
     }
 
-    // Route matching
     fn match_route(&self, path: &str, method: &str) -> Option<(&ServiceConfig, &RouteConfig)> {
         for service in &*self.services {
             for route in &service.routes {
-                // Kita hanya mencocokkan metode jika bukan rute websocket
-                // karena handshake websocket selalu GET
                 let method_matches = if route.is_websocket {
                     method == "GET"
                 } else {
@@ -588,14 +512,11 @@ impl ApiGateway {
         None
     }
 
-    // Simple route matching (supports :param patterns)
     fn is_route_match(&self, pattern: &str, path: &str) -> bool {
-        // Jika pattern diakhiri dengan '/', anggap sebagai pencocokan awalan (prefix match)
         if pattern.ends_with('/') {
             return path.starts_with(pattern);
         }
 
-        // Logika pencocokan yang sudah ada untuk path dengan parameter
         let pattern_parts: Vec<&str> = pattern.split('/').collect();
         let path_parts: Vec<&str> = path.split('/').collect();
 
@@ -612,44 +533,20 @@ impl ApiGateway {
         true
     }
 
-    // Upstream peer selection - custom logic for service routing
     pub async fn upstream_peer(&self, request: &GatewayRequest) -> Result<(String, u16), String> {
-        // Custom routing logic based on path and other criteria
         match request.path.as_str() {
-            "/health" => {
-                // Health check - return gateway status
-                return Err("HEALTH_CHECK".to_string()); // Special case
-            }
-            // path if path.starts_with("/api/v1") => {
-            //     // Remove API version prefix and route normally
-            //     let clean_path = path.strip_prefix("/api/v1").unwrap_or(path);
-            //     if let Some(service) = self.match_route(clean_path, &request.method) {
-            //         return Ok((service.host.clone(), service.port, service.is_websocket));
-            //     }
-            // }
-            // path if path.starts_with("/ws/chat") => {
-            //     return Ok(("localhost".to_string(), 9911));
-            // }
-            // path if path.starts_with("/sio/server") => {
-            //     return Ok(("localhost".to_string(), 9912));
-            // }
-            path if path.starts_with("/wallet-tracker") => {
-                return Ok(("localhost".to_string(), 8883));
-            }
-            path if path.starts_with("/ipass/api") => {
-                return Ok(("localhost".to_string(), 7111));
-            }
-            path if path.starts_with("/api/webservice") => {
-                return Ok(("localhost".to_string(), 10011));
-            }
+            "/health" => Err("HEALTH_CHECK".to_string()),
+            path if path.starts_with("/wallet-tracker") => Ok(("localhost".to_string(), 8883)),
+            path if path.starts_with("/ipass/api") => Ok(("localhost".to_string(), 7111)),
+            path if path.starts_with("/api/webservice") => Ok(("localhost".to_string(), 10011)),
             path => {
                 if let Some((service, _)) = self.match_route(path, &request.method) {
-                    return Ok((service.host.clone(), service.port));
+                    Ok((service.host.clone(), service.port))
+                } else {
+                    Err("No matching service found".to_string())
                 }
             }
         }
-
-        Err("No matching service found".to_string())
     }
 
     async fn forward_to_upstream(
@@ -661,17 +558,11 @@ impl ApiGateway {
         let upstream_url = format!("http://{}:{}{}", host, port, request.path);
         info!("Forwarding request to: {}", upstream_url);
 
-        // 1. Buat HeaderMap kosong untuk reqwest.
         let mut upstream_headers = HeaderMap::new();
-
-        // 2. Iterasi melalui header dari request asli.
         for (key, value) in &request.headers {
-            // Skip header yang dikelola oleh reqwest atau tidak relevan.
             if key == "host" || key == "connection" {
                 continue;
             }
-
-            // 3. Coba parse key dan value menjadi tipe header yang valid.
             if let (Ok(header_name), Ok(header_value)) =
                 (HeaderName::from_str(key), HeaderValue::from_str(value))
             {
@@ -681,17 +572,14 @@ impl ApiGateway {
             }
         }
 
-        // Membuat request baru ke upstream menggunakan HeaderMap yang sudah kita buat
         let upstream_request = self
             .http_client
             .request(request.method.parse()?, &upstream_url)
-            .headers(upstream_headers) // Gunakan HeaderMap yang sudah valid
+            .headers(upstream_headers)
             .body(request.body.clone());
 
-        // Mengirim request dan menunggu response
         let upstream_response = upstream_request.send().await?;
 
-        // Mendapatkan status dan headers dari response upstream
         let status_code = upstream_response.status().as_u16();
         let status_text = upstream_response
             .status()
@@ -701,13 +589,11 @@ impl ApiGateway {
 
         let mut headers = HashMap::new();
         for (key, value) in upstream_response.headers().iter() {
-            // Perlu konversi balik dari HeaderMap reqwest ke HashMap<String, String>
             if let Ok(value_str) = value.to_str() {
                 headers.insert(key.to_string(), value_str.to_string());
             }
         }
 
-        // Mendapatkan body sebagai bytes
         let body = upstream_response.bytes().await?.to_vec();
 
         info!(
@@ -724,41 +610,11 @@ impl ApiGateway {
         })
     }
 
-    // Helper function to decompress gzip data
-    fn decompress_gzip(
-        &self,
-        data: &[u8],
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        use flate2::read::GzDecoder;
-        use std::io::Read;
-
-        let mut decoder = GzDecoder::new(data);
-        let mut decompressed = Vec::new();
-        decoder.read_to_end(&mut decompressed)?;
-        Ok(decompressed)
-    }
-
-    // Helper function to decompress deflate data
-    fn decompress_deflate(
-        &self,
-        data: &[u8],
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        use flate2::read::DeflateDecoder;
-        use std::io::Read;
-
-        let mut decoder = DeflateDecoder::new(data);
-        let mut decompressed = Vec::new();
-        decoder.read_to_end(&mut decompressed)?;
-        Ok(decompressed)
-    }
-
-    // Response filter - modify response before sending to client
     pub async fn filter_response(
         &self,
         request: &GatewayRequest,
         response: &mut GatewayResponse,
     ) -> Result<(), String> {
-        // Add CORS headers
         response
             .headers
             .insert("access-control-allow-origin".to_string(), "*".to_string());
@@ -769,8 +625,6 @@ impl ApiGateway {
         response
             .headers
             .insert("access-control-allow-headers".to_string(), "*".to_string());
-
-        // Add security headers
         response
             .headers
             .insert("x-content-type-options".to_string(), "nosniff".to_string());
@@ -780,26 +634,21 @@ impl ApiGateway {
         response
             .headers
             .insert("x-xss-protection".to_string(), "1; mode=block".to_string());
-
-        // Add custom gateway header
         response
             .headers
             .insert("x-gateway".to_string(), "RustApiGateway/1.0".to_string());
 
-        // Remove problematic headers that might cause encoding issues
         response.headers.remove("server");
         response.headers.remove("x-powered-by");
         response.headers.remove("alt-svc");
-        response.headers.remove("transfer-encoding"); // Remove chunked encoding
-        response.headers.remove("content-encoding"); // Remove compression encoding
+        response.headers.remove("transfer-encoding");
+        // response.headers.remove("content-encoding");
 
-        // Ensure Content-Length is set correctly
         response.headers.insert(
             "content-length".to_string(),
             response.body.len().to_string(),
         );
 
-        // Log response
         info!(
             "Response to {}: {} - Status: {}, Body size: {} bytes",
             request.client_addr.ip(),
@@ -811,7 +660,6 @@ impl ApiGateway {
         Ok(())
     }
 
-    // FIXED: Send response to client dengan proper HTTP format
     async fn send_response(
         &self,
         stream: &mut TlsStream<TcpStream>,
@@ -832,17 +680,13 @@ impl ApiGateway {
 
         let mut http_response = format!("HTTP/1.1 {} {}\r\n", response.status_code, status_text);
 
-        // Add all headers
         for (key, value) in &response.headers {
             http_response.push_str(&format!("{}: {}\r\n", key, value));
         }
-
         http_response.push_str("\r\n");
 
-        // Send headers first
         stream.write_all(http_response.as_bytes()).await?;
 
-        // Then send body
         if !response.body.is_empty() {
             stream.write_all(&response.body).await?;
         }
@@ -851,7 +695,6 @@ impl ApiGateway {
         Ok(())
     }
 
-    // Send error response
     async fn send_error(
         &self,
         stream: &mut TlsStream<TcpStream>,
@@ -877,40 +720,31 @@ impl ApiGateway {
         self.send_response(stream, &response).await
     }
 
-    // Handle client connection
     async fn handle_connection(&self, mut stream: TlsStream<TcpStream>) {
         let request_result = self.parse_request(&mut stream).await;
-
-        if request_result.is_err() {
-            warn!(
-                "Failed to parse request, closing connection: {}",
-                request_result.err().unwrap()
-            );
+        if let Err(e) = request_result {
+            warn!("Failed to parse request, closing connection: {}", e);
             return;
         }
         let mut request = request_result.unwrap();
-        // Prioritaskan penanganan untuk file statis sebelum routing lainnya.
+
         if request.path.starts_with("/static") {
             info!("Static file request detected: {}", request.path);
             match self.handle_static_file(&request.path).await {
                 Ok(mut response) => {
-                    // Jalankan filter respons (untuk menambahkan header, dll)
                     if let Err(e) = self.filter_response(&request, &mut response).await {
                         error!("Error filtering static file response: {}", e);
-                        // Kirim error jika filter gagal, meskipun jarang terjadi
                         let _ = self
                             .send_error(&mut stream, 500, "Internal Server Error")
                             .await;
                         return;
                     }
-                    // Kirim respons file statis ke klien
                     if let Err(e) = self.send_response(&mut stream, &response).await {
                         error!("Failed to send static file response: {}", e);
                     }
                     self.log_transaction(&request, &response).await;
                 }
                 Err(_) => {
-                    // Jika file tidak ditemukan, kirim error 404
                     if let Err(e) = self
                         .send_error(&mut stream, 404, "Static file not found")
                         .await
@@ -919,14 +753,10 @@ impl ApiGateway {
                     }
                 }
             }
-            return; // Penting: Hentikan eksekusi lebih lanjut untuk koneksi ini
+            return;
         }
-        // =================== PERUBAHAN SELESAI DI SINI ===================
 
-        // Cek apakah ada rute yang cocok untuk WebSocket atau API
         let matched_route = self.match_route(&request.path, &request.method);
-
-        // Cek header untuk permintaan upgrade WebSocket
         let is_upgrade_request = request
             .headers
             .get("upgrade")
@@ -936,65 +766,73 @@ impl ApiGateway {
                 .get("connection")
                 .map_or(false, |v| v.to_lowercase().contains("upgrade"));
 
-        // KONDISI WEBSOCKET: Jika rute ditemukan, rute itu untuk websocket, DAN header-nya benar
         if let Some((_service, route)) = matched_route {
             if route.is_websocket && is_upgrade_request {
-                info!("Detected WebSocket upgrade request for route pattern '{}', handing over to proxy.", route.pattern);
+                info!(
+                    "Detected WebSocket upgrade request for route pattern '{}', handing over to proxy.",
+                    route.pattern
+                );
                 if let Err(e) = self.proxy_websocket(stream, &request).await {
                     error!("WebSocket proxy error: {}", e);
                 }
-                return; // Selesai, koneksi ini ditangani oleh proxy
+                return;
             }
         }
 
-        // Cek apakah ada rute yang cocok
-        let matched_route = self.match_route(&request.path, &request.method);
-
-        // Cek header untuk permintaan upgrade WebSocket
-        let is_upgrade_request = request
-            .headers
-            .get("upgrade")
-            .map_or(false, |v| v.eq_ignore_ascii_case("websocket"))
-            && request
-                .headers
-                .get("connection")
-                .map_or(false, |v| v.to_lowercase().contains("upgrade"));
-
-        // KONDISI BARU: Jika rute ditemukan, rute itu untuk websocket, DAN header-nya benar
-        if let Some((_service, route)) = matched_route {
-            if route.is_websocket && is_upgrade_request {
-                info!("Detected WebSocket upgrade request for route pattern '{}', handing over to proxy.", route.pattern);
-                if let Err(e) = self.proxy_websocket(stream, &request).await {
-                    error!("WebSocket proxy error: {}", e);
-                }
-                return; // Selesai, koneksi ini ditangani oleh proxy
-            }
-        }
-
-        // --- ALUR HTTP NORMAL (TIDAK BERUBAH) ---
-        // Jika tidak cocok dengan kondisi di atas, lanjutkan sebagai permintaan HTTP biasa
         let result = async {
             if let Err(error_msg) = self.filter_request(&mut request).await {
                 self.send_error(&mut stream, 429, &error_msg).await?;
                 return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
             }
 
-            // ... (Sisa kode di dalam blok `async` ini SAMA PERSIS seperti sebelumnya)
-            // ... (handle_static_file, /health, /hello, OPTIONS, dll.)
+            if request.path == "/health" {
+                let health_response = GatewayResponse {
+                    status_code: 200,
+                    status_text: "OK".to_string(),
+                    headers: {
+                        let mut headers = HashMap::new();
+                        headers.insert("content-type".to_string(), "application/json".to_string());
+                        headers
+                    },
+                    body: r#"{"status": "healthy", "gateway": "RustApiGateway"}"#.into(),
+                };
+                self.send_response(&mut stream, &health_response).await?;
+                return Ok(());
+            } else if request.method == "OPTIONS" {
+                let options_response = GatewayResponse {
+                    status_code: 200,
+                    status_text: "OK".to_string(),
+                    headers: {
+                        let mut headers = HashMap::new();
+                        headers.insert("access-control-allow-origin".to_string(), "*".to_string());
+                        headers.insert(
+                            "access-control-allow-methods".to_string(),
+                            "GET, POST, PUT, DELETE, OPTIONS".to_string(),
+                        );
+                        headers.insert(
+                            "access-control-allow-headers".to_string(),
+                            "Content-Type, Authorization, Accept-Encoding, User-Agent".to_string(),
+                        );
+                        headers.insert("access-control-max-age".to_string(), "86400".to_string());
+                        headers.insert("content-length".to_string(), "0".to_string());
+                        headers
+                    },
+                    body: Vec::new(),
+                };
+                self.send_response(&mut stream, &options_response).await?;
+                return Ok(());
+            }
 
-            // Get upstream peer
             let (host, port) = match self.upstream_peer(&request).await {
                 Ok((host, port)) => (host, port),
                 Err(error_msg) => {
                     if error_msg != "HEALTH_CHECK" {
-                        // Pastikan tidak error log untuk health check
                         self.send_error(&mut stream, 404, &error_msg).await?;
                     }
                     return Ok(());
                 }
             };
 
-            // Forward to upstream
             let mut response = match self.forward_to_upstream(&request, &host, port).await {
                 Ok(response) => response,
                 Err(e) => {
@@ -1005,11 +843,8 @@ impl ApiGateway {
                 }
             };
 
-            // Filter response
             self.filter_response(&request, &mut response).await?;
-            // Send response to client
             self.send_response(&mut stream, &response).await?;
-            // Logging
             self.log_transaction(&request, &response).await;
 
             Ok(())
@@ -1021,7 +856,6 @@ impl ApiGateway {
         }
     }
 
-    // Logging method
     pub async fn log_transaction(&self, request: &GatewayRequest, response: &GatewayResponse) {
         info!(
             "Transaction - {} {} from {} -> Status: {} | TLS: {:?}",
@@ -1033,15 +867,10 @@ impl ApiGateway {
         );
     }
 
-    // Load TLS configuration
     fn load_tls_config() -> Result<ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
-        // In a real implementation, you'd load actual certificate files
-        // For this example, we'll create a self-signed certificate
-
         let cert_file = "server.crt";
         let key_file = "server.key";
 
-        // Read certificate
         let cert_file = File::open(cert_file)?;
         let mut cert_reader = BufReader::new(cert_file);
         let cert_chain = certs(&mut cert_reader)?
@@ -1049,7 +878,6 @@ impl ApiGateway {
             .map(Certificate)
             .collect();
 
-        // Read private key
         let key_file = File::open(key_file)?;
         let mut key_reader = BufReader::new(key_file);
         let mut keys = pkcs8_private_keys(&mut key_reader)?;
@@ -1069,25 +897,20 @@ impl ApiGateway {
         Ok(config)
     }
 
-    // Start the gateway server
     pub async fn start(
         self,
         port: u16,
         port_tls: u16,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Setup TLS
         let tls_config = Self::load_tls_config()?;
         let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
-        // Start HTTP server (port 80)
         let http_listener = TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
         info!("API Gateway HTTP server listening on port {}", port);
 
-        // Start HTTPS server (port 443)
         let https_listener = TcpListener::bind(format!("0.0.0.0:{}", port_tls)).await?;
         info!("API Gateway HTTPS server listening on port {}", port_tls);
 
-        // Handle HTTPS connections
         let gateway_clone = Arc::new(self);
         let tls_acceptor_clone = tls_acceptor.clone();
 
@@ -1117,23 +940,24 @@ impl ApiGateway {
             }
         });
 
-        // Handle HTTP connections (main loop)
         loop {
             match http_listener.accept().await {
                 Ok((mut stream, addr)) => {
-                    // Tambahkan `mut` pada stream
                     info!("New HTTP connection from: {}, redirecting to HTTPS", addr);
-                    // Jalankan di thread terpisah agar tidak memblokir loop utama
                     tokio::spawn(async move {
                         let destination_path = extract_path(&mut stream).await;
-                        info!("Host: {:?}", stream.local_addr().unwrap().ip());
-                        // contoh redirect
-                        let response = format!(
-                            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{}:{}{}\r\nContent-Length: 0\r\n\r\n",
-                            stream.local_addr().unwrap().ip(),
-                            port_tls,
-                            destination_path
-                        );
+                        let response = if let Ok(local_addr) = stream.local_addr() {
+                            format!(
+                                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{}:{}{}\r\nContent-Length: 0\r\n\r\n",
+                                local_addr.ip(),
+                                port_tls,
+                                destination_path
+                            )
+                        } else {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+                                .to_string()
+                        };
+
                         if let Err(e) = stream.write_all(response.as_bytes()).await {
                             error!("Failed to send redirect response: {}", e);
                         }
@@ -1147,15 +971,11 @@ impl ApiGateway {
     }
 }
 
-// Main function
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-
     let gateway = ApiGateway::new();
-
     info!("Starting Rust API Gateway with Progressive Ban System...");
     let _ = gateway.start(80, 443).await;
-
     Ok(())
 }
