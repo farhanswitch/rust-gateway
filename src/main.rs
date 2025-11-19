@@ -76,7 +76,9 @@ pub struct GatewayResponse {
     pub body: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ServiceConfig {
     pub name: String,
     pub host: String,
@@ -84,7 +86,7 @@ pub struct ServiceConfig {
     pub routes: Vec<RouteConfig>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RouteConfig {
     pub pattern: String,
     pub method: String,
@@ -128,81 +130,22 @@ pub struct ApiGateway {
     http_client: Arc<Client>,
 }
 
+#[derive(Debug, Deserialize)]
+struct AppConfig {
+    services: Vec<ServiceConfig>,
+}
+
 impl ApiGateway {
     pub fn new() -> Self {
+        let config_path = "config.yml";
+        let config_file = std::fs::File::open(config_path)
+            .expect(&format!("Could not open file {}", config_path));
+        let app_config: AppConfig =
+            serde_yaml::from_reader(config_file).expect("Could not read values from config file.");
+
         Self {
             http_client: Arc::new(Client::new()),
-            services: Arc::new(vec![
-                ServiceConfig {
-                    name: "websocket-service".to_string(),
-                    host: "127.0.0.1".to_string(),
-                    port: 9911,
-                    routes: vec![RouteConfig {
-                        pattern: "/ws/chat".to_string(),
-                        method: "GET".to_string(),
-                        is_websocket: true,
-                    }],
-                },
-                ServiceConfig {
-                    name: "socketio-service".to_string(),
-                    host: "127.0.0.1".to_string(),
-                    port: 9912,
-                    routes: vec![RouteConfig {
-                        pattern: "/sio/server/".to_string(),
-                        method: "GET".to_string(),
-                        is_websocket: true,
-                    }],
-                },
-                ServiceConfig {
-                    name: "auth-service".to_string(),
-                    host: "127.0.0.1".to_string(),
-                    port: 8081,
-                    routes: vec![
-                        RouteConfig {
-                            pattern: "/auth/login".to_string(),
-                            method: "POST".to_string(),
-                            is_websocket: false,
-                        },
-                        RouteConfig {
-                            pattern: "/auth/validate".to_string(),
-                            method: "GET".to_string(),
-                            is_websocket: false,
-                        },
-                    ],
-                },
-                ServiceConfig {
-                    name: "user-service".to_string(),
-                    host: "127.0.0.1".to_string(),
-                    port: 8082,
-                    routes: vec![
-                        RouteConfig {
-                            pattern: "/users".to_string(),
-                            method: "GET".to_string(),
-                            is_websocket: false,
-                        },
-                        RouteConfig {
-                            pattern: "/users/:id".to_string(),
-                            method: "GET".to_string(),
-                            is_websocket: false,
-                        },
-                        RouteConfig {
-                            pattern: "/users".to_string(),
-                            method: "POST".to_string(),
-                            is_websocket: false,
-                        },
-                    ],
-                },
-                ServiceConfig {
-                    name: "crypto-service".to_string(),
-                    host: "127.0.0.1".to_string(),
-                    port: 8883,
-                    routes: vec![RouteConfig {
-                        pattern: "/wallet-tracker/wallet/list-chain".to_string(),
-                        method: "GET".to_string(),
-                        is_websocket: false,
-                    }],
-                },
-            ]),
+            services: Arc::new(app_config.services),
             rate_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -536,9 +479,6 @@ impl ApiGateway {
     pub async fn upstream_peer(&self, request: &GatewayRequest) -> Result<(String, u16), String> {
         match request.path.as_str() {
             "/health" => Err("HEALTH_CHECK".to_string()),
-            path if path.starts_with("/wallet-tracker") => Ok(("localhost".to_string(), 8883)),
-            path if path.starts_with("/ipass/api") => Ok(("localhost".to_string(), 7111)),
-            path if path.starts_with("/api/webservice") => Ok(("localhost".to_string(), 10011)),
             path => {
                 if let Some((service, _)) = self.match_route(path, &request.method) {
                     Ok((service.host.clone(), service.port))

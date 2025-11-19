@@ -1,0 +1,45 @@
+services:
+  - name: "websocket-service"
+    host: "127.0.0.1"
+    port: 9911
+    routes:
+      - pattern: "/ws/chat"
+        method: "GET"
+        is_websocket: true
+  - name: "socketio-service"
+    host: "127.0.0.1"
+    port: 9912
+    routes:
+      - pattern: "/sio/server/"
+        method: "GET"
+        is_websocket: true
+  - name: "auth-service"
+    host: "127.0.0.1"
+    port: 8081
+    routes:
+      - pattern: "/auth/login"
+        method: "POST"
+        is_websocket: false
+      - pattern: "/auth/validate"
+        method: "GET"
+        is_websocket: false
+  - name: "user-service"
+    host: "127.0.0.1"
+    port: 8082
+    routes:
+      - pattern: "/users"
+        method: "GET"
+        is_websocket: false
+      - pattern: "/users/:id"
+        method: "GET"
+        is_websocket: false
+      - pattern: "/users"
+        method: "POST"
+        is_websocket: false
+  - name: "crypto-service"
+    host: "127.0.0.1"
+    port: 8883
+    routes:
+      - pattern: "/wallet-tracker/wallet/list-chain"
+        method: "GET"
+        is_websocket: false
