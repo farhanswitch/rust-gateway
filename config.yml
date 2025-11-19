@@ -43,3 +43,10 @@ services:
       - pattern: "/wallet-tracker/wallet/list-chain"
         method: "GET"
         is_websocket: false
+  - name: "digishop-be"
+    host: "127.0.0.1"
+    port: 4777
+    routes:
+      - pattern: "/market/categories"
+        method: "GET"
+        is_websocket: false
