@@ -721,12 +721,14 @@ impl ApiGateway {
     }
 
     async fn handle_connection(&self, mut stream: TlsStream<TcpStream>) {
-        let request_result = self.parse_request(&mut stream).await;
-        if let Err(e) = request_result {
-            warn!("Failed to parse request, closing connection: {}", e);
-            return;
-        }
-        let mut request = request_result.unwrap();
+        // Handle Result secara eksplisit
+        let mut request = match self.parse_request(&mut stream).await {
+            Ok(req) => req,
+            Err(e) => {
+                warn!("Failed to parse request, closing connection: {}", e);
+                return;
+            }
+        };
 
         if request.path.starts_with("/static") {
             info!("Static file request detected: {}", request.path);
